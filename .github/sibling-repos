@@ -8,3 +8,7 @@
 # decode traces with. codetracer-trace-format is the cross-repo tests' pin.
 codetracer-trace-format
 codetracer-trace-format-nim
+# nim-stew and nim-results are the Nim packages the trace writer requires;
+# repro.nim compiles the writer and ct-print from these checkouts.
+nim-stew
+nim-results

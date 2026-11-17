@@ -275,11 +275,11 @@
         "standard-hooks-src": "standard-hooks-src"
       },
       "locked": {
-        "lastModified": 1794404852,
-        "narHash": "sha256-tCM4iOit2zNMi8e4BS9RxdLQMtA5+L/T9G19dCBezUQ=",
+        "lastModified": 1794929334,
+        "narHash": "sha256-ytDVwcj0fVpfyDL17KEQyOb+br60Z6fkQ00yp7eROb4=",
         "owner": "metacraft-labs",
         "repo": "codetracer-trace-format-nim",
-        "rev": "30bf1a17decefeadb23606bb8c1af5fe56a5d264",
+        "rev": "99928cc62bee61762107d548557dd93c83d3db75",
         "type": "github"
       },
       "original": {

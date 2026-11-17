@@ -24,14 +24,16 @@
 ##     runs, one per Go module:
 ##
 ##       - ``go test -timeout 300s ./...`` at the root (cgo on, as above);
-##       - ``go test -timeout 300s ./...`` in ``internal/version/testdata``;
+##       - ``go test -timeout 300s ./...`` in ``internal/version/testdata``
+##         (cgo on in the dev shell; off here, see that edge);
 ##       - ``CGO_ENABLED=0 WASM_BINARY_PATH=testdata/test.wasm go test ./...``
 ##         in ``internal/integration_test/fuzz/wazerolib``;
 ##
 ##     and ``test-detect-trace-format`` is ``bash
 ##     tests/detect-trace-format-test.sh``. Each is an edge below (the
 ##     fuzz-library one reads a module cache a ``go mod download`` edge
-##     fills; see that edge). The
+##     fills; see that edge), and each ``go test`` runs under the test
+##     census (below). The
 ##     root run also needs three things the dev shell or CI provides
 ##     beforehand, and each is an edge here too: the trace-writer library
 ##     cgo links, the ``ct-print`` the recorder tests decode traces with
@@ -54,14 +56,36 @@
 ## its outputs, so each test of ``make test``'s root run is run exactly once
 ## across the two edges. The builder, its stamp check and its atomic
 ## temporary outputs are unchanged: the root edge finds a matching stamp
-## because both edges run the same SDK ``rustc``. A missing or renamed
-## builder test cannot pass as "no tests to run": the edge must produce the
-## fixture files it declares, and fails when they are absent.
+## because both edges run the same SDK ``rustc``. The engine empties the
+## two fixture directories before the fixture edge runs
+## (``removeBeforeRun``), so the declared fixture files it then finds were
+## built by that run: fixtures an earlier ``just test`` left behind cannot
+## satisfy the edge, and a stamp left behind cannot make a builder skip its
+## build. A missing or renamed builder test therefore fails the edge twice
+## over: its fixtures are absent, and its census (below) names the test that
+## did not run.
+##
+## **The test census.** ``go test`` exits 0 when nothing was tested: a
+## module whose test files are gone reports "[no test files]", and a binary
+## whose tests were all renamed or deselected prints "no tests to run". An
+## edge that ran ``go test`` directly would pass on exactly the change it
+## exists to catch. So each ``go test`` edge runs ``go test -json`` under
+## ``internal/testing/gotestcensus``, built by its own cgo-less edge, which
+## reads the event stream, prints it as ``-v`` output, and fails the edge
+## unless the run shows what the edge states: the exact set of top-level
+## tests for the fixture, version and fuzz-library edges, each passing;
+## for the root edge, at least one passing test and no package whose test
+## binary ran without running a test, except the two benchmark-only
+## packages it names. The census writes a result file only when every check
+## holds, and that file is a required output of the edge, removed before
+## each run. The tests that run, and how, are the ones ``make test`` runs;
+## the census only adds the check.
 ##
 ## **Go edges.** Every ``go`` edge runs the SDK's ``go`` with:
 ##
 ##   * cgo on (except the fuzz-library edge, which ``make test`` runs with
-##     ``CGO_ENABLED=0``), ``CC`` the SDK's C compiler wrapper,
+##     ``CGO_ENABLED=0``, and the version-module edge, whose test links no
+##     cgo package), ``CC`` the SDK's C compiler wrapper,
 ##     ``CGO_CFLAGS`` naming the writer's public header directory and
 ##     ``CGO_LDFLAGS`` its library directory plus an rpath to it, so the
 ##     test binaries find the shared library at run time;
@@ -70,10 +94,11 @@
 ##     ``go env`` file, ``GOTOOLCHAIN=local`` and ``GOPROXY=off``: the
 ##     modules vendor or replace every dependency, so nothing is
 ##     downloaded;
-##   * ``-count=1`` and ``-v``. Neither changes which tests run:
-##     ``-count=1`` keeps Go from replaying a cached result, and ``-v``
-##     makes the edge's log name every test and its outcome, so a run can
-##     be checked against ``just test`` test by test.
+##   * ``-count=1`` and ``-json``. Neither changes which tests run:
+##     ``-count=1`` keeps Go from replaying a cached result, and ``-json``
+##     feeds the test census, which prints the stream as ``-v`` would, so
+##     the edge's log names every test and its outcome and a run can be
+##     checked against ``just test`` test by test.
 ##
 ## **Relinking.** Go's build cache keys a cgo link on its flags, not on the
 ## bytes of the libraries they name, so a rebuilt writer library in an
@@ -109,8 +134,9 @@
 ## built as a library that linker can consume). Each cgo edge is therefore
 ## an edge on Windows that fails with a message naming exactly that, rather
 ## than a guessed toolchain, a dropped edge or the cgo-less stub build. The
-## fuzz-library tests (cgo off) and the detect-script test keep their real
-## edges there, with ``go`` and ``bash`` from the runner's ``PATH``.
+## cgo-less edges (the census build, the version-module and fuzz-library
+## tests) and the detect-script test keep their real edges there, with
+## ``go`` and ``bash`` from the runner's ``PATH``.
 ##
 ## **Tool provisioning.** ``defaultToolProvisioning "path"``: ``git``,
 ## ``bash``, ``sh`` and the coreutils the detect-script test links come from
@@ -157,6 +183,26 @@ const
     ## package directory ``./...`` reaches, and the test data its tests
     ## read (``test_code/rust_test.rs`` is the source of the ``rust_test``
     ## fixture). The two nested modules sit under ``internal``.
+  fixtureCensus = ["-expect", "TestRecorderGoldenFixturesBuild",
+                   "-expect", "TestRustFixtureBuilds"]
+    ## The fixture edge's census: exactly the two tests
+    ## ``fixtureTestSelector`` names, each passing.
+  rootCensus = [
+    "-allow-no-tests",
+    "github.com/tetratelabs/wazero/internal/integration_test/libsodium",
+    "-allow-no-tests",
+    "github.com/tetratelabs/wazero/internal/integration_test/stdlibs"]
+    ## The root edge's census: at least one test passes, and every package
+    ## whose test binary runs runs a test, except these two, which hold
+    ## benchmarks only (``make test`` runs them as "no tests to run";
+    ## their benchmarks run in the integration workflow).
+  versionCensus = ["-expect", "TestGetWazeroVersion"]
+    ## ``internal/version/testdata/main_test.go``'s one test.
+  fuzzCensus = ["-expect", "TestReRunFailedRequireNoDiffCase",
+                "-expect", "TestReRunFailedValidateCase"]
+    ## ``internal/integration_test/fuzz/wazerolib``'s two tests. Each skips
+    ## when it cannot read ``WASM_BINARY_PATH``; the census requires both to
+    ## pass, so a missing ``testdata/test.wasm`` fails the edge too.
   windowsCgoCapabilityUnavailable =
     "codetracer-wasm-recorder: this edge builds or tests the recorder with " &
     "cgo (CGO_ENABLED=1), linking the codetracer-trace-format-nim CTFS " &
@@ -203,9 +249,10 @@ package codetracer_wasm_recorder:
     "grep"
     "cmp"
     when defined(windows):
-      # Go for the cgo-less fuzz-library tests, from the runner's PATH (the
-      # SDK below has no Windows realization), and the POSIX shell that
-      # prints each capability-unavailable message.
+      # Go for the cgo-less edges (the test census, the version-module and
+      # fuzz-library tests), from the runner's PATH (the SDK below has no
+      # Windows realization), and the POSIX shell that prints each
+      # capability-unavailable message.
       "go >=1.22"
       "sh"
     else:
@@ -284,7 +331,51 @@ package codetracer_wasm_recorder:
         ("GOPROXY", "off"),
         ("TMPDIR", base / "tmp")]
 
-    var fuzzLibraryTools: seq[string]
+    # The Go that the cgo-less edges run: the SDK's off Windows, the runner's
+    # ``PATH`` Go on Windows (module doc, "Platforms"). Cgo is off on those
+    # edges, so they need no C compiler.
+    let goSelector = (when defined(windows): "go" else: "recorder-go-sdk")
+    let plainGoTools = @[goSelector]
+
+    # ---- The test census ------------------------------------------------
+    #
+    # Module doc, "The test census". One cgo-less ``go build`` of
+    # ``internal/testing/gotestcensus``, which every ``go test`` edge runs
+    # its ``go test -json`` under.
+    let censusBinary = root / ".repro/build/bin" / ("gotestcensus" & binSuffix)
+    let censusScratch = goScratch("test-census-build")
+    let censusBuildCall = publicCliCall(goSelector, goSelector, "",
+      "codetracer-wasm-recorder.go-build-test-census", @[
+        cliArgSeq("args", @["build", "-buildvcs=false", "-o", censusBinary,
+          "./internal/testing/gotestcensus"], kind = cpkPositional)])
+    let censusBuild = buildAction(
+      "codetracer-wasm-recorder.go-build-test-census", censusBuildCall,
+      inputs = rooted(@["go.mod", "go.sum", "vendor/modules.txt",
+        "internal/testing/gotestcensus"]),
+      outputs = @[censusBinary],
+      scratchDirs = censusScratch.dirs,
+      env = @[("CGO_ENABLED", "0")] & censusScratch.env,
+      toolIdentityRefs = plainGoTools,
+      dependencyPolicy = automaticMonitorPolicy())
+
+    proc censusResult(edge: string): string =
+      ## The census file the edge ``codetracer-wasm-recorder.<edge>`` must
+      ## produce: written by ``gotestcensus`` only when the expected tests
+      ## ran and passed.
+      root / ".repro/build/test-census" / (edge & ".json")
+
+    proc goTestUnderCensus(edge: string; expectations: openArray[string];
+                           goTestArgs: openArray[string]): PublicCliCall =
+      ## ``gotestcensus <expectations> -- go test -json <goTestArgs>``.
+      ## ``-json`` takes the place of ``-v``: the census prints the stream
+      ## as ``-v`` output, so the edge's log still names every test and its
+      ## outcome. ``go`` is the one the edge's tool refs put on ``PATH``.
+      var argv = @[censusBinary, "-result", censusResult(edge)]
+      argv.add(expectations)
+      argv.add(@["--", "go", "test", "-json"])
+      argv.add(goTestArgs)
+      inlineExecCall(argv)
+
     var cgoEdges: seq[BuildActionDef]
 
     when defined(windows):
@@ -303,13 +394,10 @@ package codetracer_wasm_recorder:
 
       let wazeroBuild = capabilityUnavailable("go-build")
       cgoEdges = @[capabilityUnavailable("go-test-fixtures"),
-                   capabilityUnavailable("go-test-root"),
-                   capabilityUnavailable("go-test-version")]
-      fuzzLibraryTools = @["go"]
+                   capabilityUnavailable("go-test-root")]
     else:
       const goTools = @["recorder-go-sdk", "recorder-cc-sdk"]
       const goTestTools = goTools & @["recorder-rustc-sdk"]
-      fuzzLibraryTools = goTools
 
       # ---- The trace-writer library and ct-print -----------------------
       #
@@ -367,25 +455,30 @@ package codetracer_wasm_recorder:
       # to a process-private temporary beside it and rename it into place,
       # and rustc writes its own temporaries there, so the two output
       # directories are the edge's declared write roots and the stamps and
-      # ``.wasm`` files the outputs it must produce.
+      # ``.wasm`` files the outputs it must produce. The engine empties both
+      # directories before every run (``removeBeforeRun``), so the outputs
+      # it then finds are this run's: fixtures and stamps an earlier
+      # ``just test`` left there can neither satisfy the declared outputs
+      # nor let the builders skip a build.
       var fixtureOutputs = @[goldenFixtureDir / "stamp.txt",
                              rustFixtureDir / "rust_test.wasm",
                              rustFixtureDir / "rust_test.stamp"]
       for name in goldenFixtureNames:
         fixtureOutputs.add(goldenFixtureDir / (name & ".wasm"))
       let fixtureScratch = goScratch("test-fixtures")
-      let fixtureCall = publicCliCall("recorder-go-sdk", "recorder-go-sdk", "",
-        "codetracer-wasm-recorder.go-test-fixtures", @[
-          cliArgSeq("args", @["test", "-count=1", "-v",
-            "-run", fixtureTestSelector, "./cmd/wazero"],
-            kind = cpkPositional)])
+      let fixtureCall = goTestUnderCensus("go-test-fixtures",
+        fixtureCensus, ["-count=1", "-run", fixtureTestSelector,
+          "./cmd/wazero"])
       let fixtures = buildAction("codetracer-wasm-recorder.go-test-fixtures",
         fixtureCall,
-        deps = @[writerLibrary.id],
+        deps = @[writerLibrary.id, censusBuild.id],
         inputs = rooted(@goModuleInputs & @["flake.lock",
-          "tools/test-sdk/default.nix", "test_sdk_tools.nim"]) & writerInputs,
-        outputs = rooted(fixtureOutputs),
+          "tools/test-sdk/default.nix", "test_sdk_tools.nim"]) &
+          writerInputs & @[censusBinary],
+        outputs = rooted(fixtureOutputs) & @[censusResult("go-test-fixtures")],
         declaredOutputs = rooted(@[goldenFixtureDir, rustFixtureDir]),
+        removeBeforeRun = rooted(@[goldenFixtureDir, rustFixtureDir]) &
+          @[censusResult("go-test-fixtures")],
         scratchDirs = fixtureScratch.dirs,
         env = cgoEnv & fixtureScratch.env,
         toolIdentityRefs = goTestTools,
@@ -397,42 +490,45 @@ package codetracer_wasm_recorder:
       # above ran. It reads the fixtures (their stamps match, so nothing is
       # rebuilt), the writer and ``ct-print``.
       let rootScratch = goScratch("test-root")
-      let rootCall = publicCliCall("recorder-go-sdk", "recorder-go-sdk", "",
-        "codetracer-wasm-recorder.go-test-root", @[
-          cliArgSeq("args", @["test", "-timeout", "300s", "-count=1", "-v",
-            "-skip", fixtureTestSelector, "./..."],
-            kind = cpkPositional)])
+      let rootCall = goTestUnderCensus("go-test-root", rootCensus,
+        ["-timeout", "300s", "-count=1", "-skip", fixtureTestSelector,
+          "./..."])
       let rootTests = buildAction("codetracer-wasm-recorder.go-test-root",
         rootCall,
-        deps = @[writerLibrary.id, ctPrint.id, fixtures.id],
+        deps = @[writerLibrary.id, ctPrint.id, fixtures.id, censusBuild.id],
         inputs = rooted(@goModuleInputs & fixtureOutputs &
-          @[ctPrintPath(nimRoot)]) & writerInputs,
+          @[ctPrintPath(nimRoot)]) & writerInputs & @[censusBinary],
+        outputs = @[censusResult("go-test-root")],
+        removeBeforeRun = @[censusResult("go-test-root")],
         scratchDirs = rootScratch.dirs,
         env = cgoEnv & rootScratch.env,
         toolIdentityRefs = goTestTools,
         dependencyPolicy = automaticMonitorPolicy())
-
-      # ---- internal/version/testdata module tests ------------------------
-      #
-      # ``make test``'s second line, in the nested module's directory, with
-      # the dev shell's cgo setting.
-      let versionScratch = goScratch("test-version")
-      let versionCall = publicCliCall("recorder-go-sdk", "recorder-go-sdk", "",
-        "codetracer-wasm-recorder.go-test-version", @[
-          cliArgSeq("args", @["test", "-timeout", "300s", "-count=1", "-v",
-            "./..."], kind = cpkPositional)])
-      let versionTests = buildAction(
-        "codetracer-wasm-recorder.go-test-version", versionCall,
-        deps = @[writerLibrary.id],
-        inputs = rooted(@goModuleInputs) & writerInputs,
-        scratchDirs = versionScratch.dirs,
-        env = cgoEnv & versionScratch.env,
-        toolIdentityRefs = goTools,
-        cwdKind = acwdCustom, cwdCustomPath = "internal/version/testdata",
-        dependencyPolicy = automaticMonitorPolicy())
-      cgoEdges = @[fixtures, rootTests, versionTests]
+      cgoEdges = @[fixtures, rootTests]
 
     discard collect("default", @[wazeroBuild])
+
+    # ---- internal/version/testdata module tests ---------------------------
+    #
+    # ``make test``'s second line, in the nested module's directory. Cgo is
+    # off: the module's one test links ``internal/version`` and the standard
+    # library, no cgo package, so the dev shell's ``CGO_ENABLED=1`` changes
+    # nothing about what it builds or runs, and with cgo off the edge needs
+    # no C toolchain and runs on Windows too.
+    let versionScratch = goScratch("test-version")
+    let versionCall = goTestUnderCensus("go-test-version", versionCensus,
+      ["-timeout", "300s", "-count=1", "./..."])
+    let versionTests = buildAction(
+      "codetracer-wasm-recorder.go-test-version", versionCall,
+      deps = @[censusBuild.id],
+      inputs = rooted(@goModuleInputs) & @[censusBinary],
+      outputs = @[censusResult("go-test-version")],
+      removeBeforeRun = @[censusResult("go-test-version")],
+      scratchDirs = versionScratch.dirs,
+      env = @[("CGO_ENABLED", "0")] & versionScratch.env,
+      toolIdentityRefs = plainGoTools,
+      cwdKind = acwdCustom, cwdCustomPath = "internal/version/testdata",
+      dependencyPolicy = automaticMonitorPolicy())
 
     # ---- Fuzz-library tests ----------------------------------------------
     #
@@ -449,7 +545,6 @@ package codetracer_wasm_recorder:
     # (``go mod download`` verifies every module against it), and the test
     # edge reads that cache with downloads off.
     const fuzzModuleRoot = "internal/integration_test/fuzz"
-    let goSelector = (when defined(windows): "go" else: "recorder-go-sdk")
     let fuzzModuleCache = root / goScratchRoot / "fuzz-module-cache"
     let downloadScratch = goScratch("fuzz-module-download")
     var downloadEnv: seq[(string, string)] = @[]
@@ -476,7 +571,7 @@ package codetracer_wasm_recorder:
       removeBeforeRun = @[fuzzModuleCache],
       scratchDirs = downloadScratch.dirs,
       env = downloadEnv,
-      toolIdentityRefs = fuzzLibraryTools,
+      toolIdentityRefs = plainGoTools,
       cwdKind = acwdCustom, cwdCustomPath = fuzzModuleRoot,
       dependencyPolicy = automaticMonitorPolicy())
 
@@ -487,17 +582,17 @@ package codetracer_wasm_recorder:
       if name != "GOMODCACHE":
         fuzzEnv.add((name, value))
     fuzzEnv.add(("GOMODCACHE", fuzzModuleCache))
-    let fuzzCall = publicCliCall(goSelector, goSelector, "",
-      "codetracer-wasm-recorder.go-test-fuzz-wazerolib", @[
-        cliArgSeq("args", @["test", "-count=1", "-v", "./..."],
-          kind = cpkPositional)])
+    let fuzzCall = goTestUnderCensus("go-test-fuzz-wazerolib", fuzzCensus,
+      ["-count=1", "./..."])
     let fuzzLibraryTests = buildAction(
       "codetracer-wasm-recorder.go-test-fuzz-wazerolib", fuzzCall,
-      deps = @[fuzzModuleDownload.id],
-      inputs = rooted(@goModuleInputs) & @[fuzzModuleCache],
+      deps = @[fuzzModuleDownload.id, censusBuild.id],
+      inputs = rooted(@goModuleInputs) & @[fuzzModuleCache, censusBinary],
+      outputs = @[censusResult("go-test-fuzz-wazerolib")],
+      removeBeforeRun = @[censusResult("go-test-fuzz-wazerolib")],
       scratchDirs = fuzzScratch.dirs,
       env = fuzzEnv,
-      toolIdentityRefs = fuzzLibraryTools,
+      toolIdentityRefs = plainGoTools,
       cwdKind = acwdCustom,
       cwdCustomPath = "internal/integration_test/fuzz/wazerolib",
       dependencyPolicy = automaticMonitorPolicy())
@@ -525,4 +620,5 @@ package codetracer_wasm_recorder:
         "touch", "grep", "cmp"],
       dependencyPolicy = automaticMonitorPolicy(), cacheable = false)
 
-    discard collect("test", cgoEdges & @[fuzzLibraryTests, detectTest])
+    discard collect("test", cgoEdges & @[versionTests, fuzzLibraryTests,
+                                         detectTest])

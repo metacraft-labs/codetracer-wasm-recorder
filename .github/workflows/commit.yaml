@@ -121,9 +121,13 @@ jobs:
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       # Windows has no Nix: the repro dev env stands in for the dev shell.
-      # It does not provision Go or cgo there yet (codetracer-wasm-recorder
-      # repro.nim, "Platforms"), so this leg fails rather than borrowing
-      # a toolchain from actions/setup-go.
+      # It does not provision a pinned Go or the cgo toolchain there yet
+      # (codetracer-wasm-recorder repro.nim, "Platforms"): its `go` is
+      # whatever Go the runner has on PATH, and nothing provides the
+      # trace-writer library the recorder's cgo writer links. The version
+      # check below fails the leg loudly when the runner's Go is not the one
+      # the leg is named for; the leg is not expected to pass until that
+      # provisioning exists.
       - name: Setup dev env (Windows)
         if: runner.os == 'Windows'
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev

@@ -26,6 +26,9 @@ defaults:
 env:  # Update this prior to requiring a higher minor version in go.mod
   GO_VERSION: "1.24"
   TINYGO_VERSION: "0.35.0"
+  # The newest Go TinyGo 0.35 supports: the TinyGo jobs build and run their
+  # test binaries in the `go-1-23` dev shell, which carries it.
+  TINYGO_GO_VERSION: "1.23"
   ZIG_VERSION: "0.11.0"
   BINARYEN_VERSION: "116"
   STDLIB_TESTS: "internal/integration_test/stdlibs"
@@ -138,15 +141,23 @@ jobs:
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       # Windows has no Nix: the repro dev env stands in for the dev shell.
-      # It does not provision Go there yet (codetracer-wasm-recorder repro.nim,
-      # "Platforms"), so this leg fails rather than borrowing a toolchain
-      # from actions/setup-go.
+      # It does not provision a pinned Go there yet (codetracer-wasm-recorder
+      # repro.nim, "Platforms"): its `go` is whatever Go the runner has on
+      # PATH. The version check below fails this leg loudly when that is not
+      # the Go the leg is named for, instead of testing another one.
       - name: Setup dev env (Windows)
         if: runner.os == 'Windows'
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
           gh-token: ${{ steps.app-token.outputs.token }}
+
+      # The dev env must supply the Go this job is named for (on Windows its
+      # `go` comes from the runner's PATH).
+      - name: Check the dev env's Go is Go-${{ env.GO_VERSION }}
+        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_WANTED}[. ]"
+        env:
+          GO_WANTED: ${{ env.GO_VERSION }}
 
       - name: Run built test binaries
         run: |
@@ -177,7 +188,11 @@ jobs:
           echo "/usr/local/tinygo/bin" >> $GITHUB_PATH
 
       # Go 1.23, the latest supported by TinyGo 0.35: the `go-1-23` dev shell.
+      # The token, the dev env and the check are needed only to build, so,
+      # like the build step, they are skipped when the binaries came from the
+      # cache.
       - name: Generate CI token
+        if: steps.binary-cache.outputs.cache-hit != 'true'
         id: app-token
         uses: actions/create-github-app-token@v1
         with:
@@ -186,6 +201,7 @@ jobs:
           owner: metacraft-labs
 
       - name: Setup dev env
+        if: steps.binary-cache.outputs.cache-hit != 'true'
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
@@ -196,6 +212,12 @@ jobs:
           attic-token: ${{ secrets.ATTIC_TOKEN }}
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      - name: Check the dev env's Go is Go-${{ env.TINYGO_GO_VERSION }}
+        if: steps.binary-cache.outputs.cache-hit != 'true'
+        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_WANTED}[. ]"
+        env:
+          GO_WANTED: ${{ env.TINYGO_GO_VERSION }}
 
       - name: Build Test Binaries
         if: steps.binary-cache.outputs.cache-hit != 'true'
@@ -260,15 +282,25 @@ jobs:
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       # Windows has no Nix: the repro dev env stands in for the dev shell.
-      # It does not provision Go there yet (codetracer-wasm-recorder repro.nim,
-      # "Platforms"), so this leg fails rather than borrowing a toolchain
-      # from actions/setup-go.
+      # It does not provision a pinned Go there yet (codetracer-wasm-recorder
+      # repro.nim, "Platforms"): its `go` is whatever Go the runner has on
+      # PATH. The version check below fails this leg loudly when that is not
+      # the Go the leg is named for, instead of testing another one.
       - name: Setup dev env (Windows)
         if: runner.os == 'Windows'
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
           gh-token: ${{ steps.app-token.outputs.token }}
+
+      # The dev env must supply the Go this job is named for (on Windows its
+      # `go` comes from the runner's PATH, so this leg fails there unless the
+      # runner's Go happens to be Go 1.23: the Windows dev env provisions no Go
+      # of its own).
+      - name: Check the dev env's Go is Go-${{ env.TINYGO_GO_VERSION }}
+        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_WANTED}[. ]"
+        env:
+          GO_WANTED: ${{ env.TINYGO_GO_VERSION }}
 
       - name: Run test binaries
         run: |
@@ -317,9 +349,10 @@ jobs:
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       # Windows has no Nix: the repro dev env stands in for the dev shell.
-      # It does not provision Go there yet (codetracer-wasm-recorder repro.nim,
-      # "Platforms"), so this leg fails rather than borrowing a toolchain
-      # from actions/setup-go.
+      # It does not provision a pinned Go there yet (codetracer-wasm-recorder
+      # repro.nim, "Platforms"): its `go` is whatever Go the runner has on
+      # PATH. The version check below fails this leg loudly when that is not
+      # the Go the leg is named for, instead of testing another one.
       - name: Setup dev env (Windows)
         if: runner.os == 'Windows'
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
@@ -327,11 +360,27 @@ jobs:
           env-flavor: reprobuild
           gh-token: ${{ steps.app-token.outputs.token }}
 
+      # The dev env must supply the Go this job is named for (on Windows its
+      # `go` comes from the runner's PATH).
+      - name: Check the dev env's Go is Go-${{ env.GO_VERSION }}
+        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_WANTED}[. ]"
+        env:
+          GO_WANTED: ${{ env.GO_VERSION }}
+
       # Built in the dev shell, so it is the recording wazero this repository
-      # ships, at the path the adapter is pointed at below (upstream relied on
-      # setup-go putting GOPATH/bin on PATH).
+      # ships (upstream relied on setup-go putting GOPATH/bin on PATH). The
+      # adapter is handed it by full path (TEST_RUNTIME_EXE, read by
+      # .github/wasi_testsuite_adapter.py), with Windows' `.exe` suffix and in
+      # the forward-slash form both Python's shlex and Windows accept, so no
+      # PATH lookup is involved.
       - name: Install wazero
-        run: dev-exec go build -o "$RUNNER_TEMP/wazero-bin/wazero" ./cmd/wazero
+        run: |
+          exe="$RUNNER_TEMP/wazero-bin/wazero"
+          if [ "$RUNNER_OS" = Windows ]; then exe="$exe.exe"; fi
+          dev-exec go build -o "$exe" ./cmd/wazero
+          if [ "$RUNNER_OS" = Windows ]; then exe="$(cygpath -m "$exe")"; fi
+          test -f "$exe"
+          echo "TEST_RUNTIME_EXE=$exe" >> "$GITHUB_ENV"
 
       - name: Checkout wasi-testsuite
         uses: actions/checkout@v4
@@ -356,7 +405,6 @@ jobs:
       - name: Run all wasi-testsuite
         working-directory: wasi-testsuite
         run: |
-          export PATH="$RUNNER_TEMP/wazero-bin:$PATH"
           python3 test-runner/wasi_test_runner.py \
             -t ./tests/assemblyscript/testsuite/ \
             ./tests/c/testsuite/ \
@@ -414,9 +462,10 @@ jobs:
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       # Windows has no Nix: the repro dev env stands in for the dev shell.
-      # It does not provision Go there yet (codetracer-wasm-recorder repro.nim,
-      # "Platforms"), so this leg fails rather than borrowing a toolchain
-      # from actions/setup-go.
+      # It does not provision a pinned Go there yet (codetracer-wasm-recorder
+      # repro.nim, "Platforms"): its `go` is whatever Go the runner has on
+      # PATH. The version check below fails this leg loudly when that is not
+      # the Go the leg is named for, instead of testing another one.
       - name: Setup dev env (Windows)
         if: runner.os == 'Windows'
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev

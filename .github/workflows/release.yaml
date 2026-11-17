@@ -10,6 +10,11 @@ on:
     branches: [main, dev, stable]
     tags: 'v[0-9]+.[0-9]+.[0-9]+**'  # Ex. v0.2.0 v0.2.1-rc2
 
+# LOCAL DIVERGENCE from upstream wazero: Go comes from this repository's dev
+# environment (setup-dev-env + `dev-exec`), not from actions/setup-go, and the
+# macOS leg runs on the self-hosted Apple-silicon pool. `pre_release` runs on
+# Windows (WiX and osslsigncode), where there is no Nix: the repro dev env
+# stands in for the dev shell there. Re-apply on any re-vendor.
 env: # Update this prior to requiring a higher minor version in go.mod
   GO_VERSION: "1.24"
 
@@ -33,10 +38,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - name: Generate CI token
+        id: app-token
+        uses: actions/create-github-app-token@v1
         with:
-          cache: false
-          go-version: ${{ env.GO_VERSION }}
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      # The repro dev env does not provision Go on Windows yet
+      # (codetracer-wasm-recorder repro.nim, "Platforms"): its `go` resolves
+      # from PATH. The next step refuses a Go that is not GO_VERSION, so the
+      # release is never built with whatever the runner happens to carry.
+      - name: Setup dev env (Windows)
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ steps.app-token.outputs.token }}
+
+      - name: Check the dev env's Go is GO_VERSION
+        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_VERSION}[. ]"
 
       - uses: actions/cache@v4
         with:
@@ -89,7 +110,7 @@ jobs:
           # value is data now, which is the point of the change.
           # (Do not write a GitHub expression in this comment: actionlint
           # parses expressions inside run bodies, comments included.)
-          make dist VERSION="$VERSION"
+          dev-exec make dist VERSION="$VERSION"
           echo "VERSION=${VERSION}" >> $GITHUB_ENV
         shell: bash
 
@@ -101,7 +122,7 @@ jobs:
         run: | # Note: MSI_VERSION requires . as a separator and admits only numbers, so replace "-[a-z]*" in the tag with ".".
           VERSION=${GITHUB_REF#refs/tags/v}
           MSI_VERSION=${VERSION//-[a-z]*./.}
-          make dist VERSION=$VERSION MSI_VERSION=$MSI_VERSION
+          dev-exec make dist VERSION=$VERSION MSI_VERSION=$MSI_VERSION
           echo "VERSION=${VERSION}" >> $GITHUB_ENV
         shell: bash
 
@@ -129,12 +150,15 @@ jobs:
   # pre_release_test tests the artifacts built by pre_release in the OS dependent way.
   pre_release_test:
     needs: pre_release
-    name: Pre-release test (${{ matrix.os }})
+    name: Pre-release test (${{ join(matrix.os, '-') }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false # don't fail fast as sometimes failures are arch/OS specific
       matrix:
-        os: [ubuntu-22.04, macos-14, windows-2022]
+        os:
+          - ubuntu-22.04
+          - [self-hosted, macos, arm64]
+          - windows-2022
 
     steps:
       - uses: actions/checkout@v4

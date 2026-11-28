@@ -264,6 +264,44 @@ func TestVerifyStylusEntrypointFailureExitsNonZero(t *testing.T) {
 }
 
 // ===========================================================================
+// verify_stylus_module_without_entrypoint_is_refused
+// ===========================================================================
+
+// TestVerifyStylusModuleWithoutEntrypointIsRefused: a module that exports
+// no `user_entrypoint` — a Stylus crate's export-abi binary, which a build
+// writes into the same folder as the contract's cdylib — is refused by
+// name and exits non-zero. Calling the missing export used to dereference
+// nil, and the process died with exit 139 and no word about the cause.
+func TestVerifyStylusModuleWithoutEntrypointIsRefused(t *testing.T) {
+	t.Setenv("CODETRACER_WASM_RECORDER_OUT_DIR", "")
+
+	// The smallest such module: one exported memory, nothing else.
+	module := []byte{
+		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+		0x05, 0x03, 0x01, 0x00, 0x01, // memory section: one memory, min 1 page
+		0x07, 0x0a, 0x01, 0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02, 0x00, // export "memory"
+	}
+	dir := t.TempDir()
+	wasmPath := filepath.Join(dir, "no_entrypoint.wasm")
+	require.NoError(t, os.WriteFile(wasmPath, module, 0o600))
+
+	exitCode, stdout, stderr := runMain(t, "", []string{
+		"run", "--stylus=testdata/stylus/entrypoint_trace.json", wasmPath,
+	})
+	combined := stdout + stderr
+
+	require.True(t, strings.Contains(combined, "exports no user_entrypoint"),
+		"the refusal must name the missing export; output:\n%s", combined)
+	require.False(t, strings.Contains(combined, "nil pointer dereference"),
+		"the missing export must not be called; output:\n%s", combined)
+	require.False(t, strings.Contains(combined, "SIGSEGV"),
+		"the missing export must not be called; output:\n%s", combined)
+	require.True(t, exitCode != 0 && exitCode != 139,
+		"a module with no entrypoint is a failed run, reported by its own exit "+
+			"status; got %d; output:\n%s", exitCode, combined)
+}
+
+// ===========================================================================
 // verify_trace_write_failure_exits_non_zero
 // ===========================================================================
 

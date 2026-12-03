@@ -47,19 +47,22 @@ test:
 test-detect-trace-format:
     bash tests/detect-trace-format-test.sh
 
-# Run tracewriter package tests (CTFS-only — the Rust FFI writer was
-# removed in the 2026-05-08 convention compliance pass; see
-# AUDIT-CTFS-2026-05.md).  This recipe is preserved as the canonical
-# pure-Go writer test entry point and is kept stable so external CI does
-# not break.
+# Run the tracewriter package tests: the CTFS writer's, which are cgo-only
+# (`//go:build cgo`) because the writer links the codetracer-trace-format-nim
+# C ABI, so cgo is on explicitly and the dev shell supplies the writer library
+# (`scripts/detect-trace-format.sh`).  `go test` passes on "[no test files]"
+# (all a cgo-less run of this package finds) or "no tests to run", so the run
+# goes through `internal/testing/gotestcensus`, which fails unless exactly
+# these tests ran and passed.  The recipe name predates the Rust FFI writer's
+# removal (2026-05-08) and is kept so external CI does not break.
 test-tracewriter-go:
-    CGO_ENABLED=0 go test ./tracewriter/ -v -run 'TestGoWriter'
+    CGO_ENABLED=0 go run ./internal/testing/gotestcensus \
+        -expect TestCtfsWriterStoresEveryEventKindExactly \
+        -expect TestCtfsWriterRefusesAnUnassignedEventKind \
+        -- env CGO_ENABLED=1 go test -json -count=1 ./tracewriter/
 
-# Convention compliance follow-up — 2026-05-08: the Rust FFI writer was
-# removed alongside the `--format` flag.  This alias is retained so older
-# wrappers / docs that invoke `just test-tracewriter` keep working — it
-# now runs the same single CTFS-only writer test set as
-# `test-tracewriter-go`.
+# Retained so older wrappers / docs that invoke `just test-tracewriter` keep
+# working; it runs the same tests as `test-tracewriter-go`.
 test-tracewriter: test-tracewriter-go
 
 # Verify the CLI matches the conventions in

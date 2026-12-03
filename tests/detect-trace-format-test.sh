@@ -33,8 +33,19 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
+# The script's diagnostics from the latest `detect` run, after the PATH it
+# ran with. They are kept rather than discarded so that a failed assertion
+# shows what the script did (which builder it tried, whether the build ran)
+# and whether it really ran in the isolated environment above, not only its
+# outcome.
+DETECT_LOG="$WORK/detect.log"
+
 fail() {
   echo "FAIL: $*" >&2
+  if [ -s "$DETECT_LOG" ]; then
+    echo "--- detect-trace-format.sh diagnostics from the latest run:" >&2
+    cat "$DETECT_LOG" >&2
+  fi
   exit 1
 }
 
@@ -62,10 +73,30 @@ done
 
 builds() { cat "$WORK/builds" 2>/dev/null || echo 0; }
 
-# Source the script in a clean subshell; print the CGO_LDFLAGS it exports.
+# Runs `bash -c "$1"` in the scratch environment: nothing inherited but HOME,
+# the cache directory and a PATH holding only $WORK/bin, plus any NAME=VALUE
+# given as further arguments.
+#
+# `--norc` and the closed standard input are what keep that environment.
+# Bash treats a shell whose standard input is a network connection as one
+# started by a remote shell daemon and then reads its startup files even for
+# `bash -c` (bash(1), INVOCATION); NixOS's bash also reads /etc/bashrc, which
+# resets PATH to the system profile. The test used to inherit its caller's
+# standard input, so wherever that was a socket (an agent's or CI runner's
+# process supervisor, for one) the script under test ran with the system PATH,
+# found `repro` and `nix` instead of the stub `nimble`, built nothing, and the
+# first assertion failed with "builds: 0".
+isolated() {
+  local script="$1"
+  shift
+  env -i HOME="$WORK" XDG_CACHE_HOME="$WORK/cache" PATH="$WORK/bin" "$@" \
+    bash --norc -c "$script" </dev/null
+}
+
+# Source the script in the scratch environment; print the CGO_LDFLAGS it
+# exports.
 detect() {
-  env -i HOME="$WORK" XDG_CACHE_HOME="$WORK/cache" PATH="$WORK/bin" \
-    bash -c "source '$WORK/rec/scripts/detect-trace-format.sh' >/dev/null 2>&1; printf '%s' \"\$CGO_LDFLAGS\""
+  isolated "echo \"PATH seen by the script: \$PATH\" >'$DETECT_LOG'; source '$WORK/rec/scripts/detect-trace-format.sh' >/dev/null 2>>'$DETECT_LOG'; printf '%s' \"\$CGO_LDFLAGS\""
 }
 
 link_dir() { # CGO_LDFLAGS -> the -L directory
@@ -111,9 +142,8 @@ cmp -s "$dir/libcodetracer_trace_writer.a" "$NIM/libcodetracer_trace_writer.a" |
 
 # The dev shell's libzstd directory: in CGO_LDFLAGS, no NIX_PATH needed.
 mkdir -p "$WORK/zstd/lib"
-zflags="$(env -i HOME="$WORK" XDG_CACHE_HOME="$WORK/cache" PATH="$WORK/bin" \
-  CODETRACER_WASM_ZSTD_LIB_DIR="$WORK/zstd/lib" \
-  bash -c "source '$WORK/rec/scripts/detect-trace-format.sh' >/dev/null 2>&1; printf '%s' \"\$CGO_LDFLAGS\"")"
+zflags="$(isolated "source '$WORK/rec/scripts/detect-trace-format.sh' >/dev/null 2>&1; printf '%s' \"\$CGO_LDFLAGS\"" \
+  CODETRACER_WASM_ZSTD_LIB_DIR="$WORK/zstd/lib")"
 case " $zflags " in
 *" -L$WORK/zstd/lib "*) ;;
 *) fail "CODETRACER_WASM_ZSTD_LIB_DIR is not a -L in CGO_LDFLAGS ('$zflags')" ;;
@@ -124,9 +154,8 @@ case " $zflags " in
 esac
 
 # A named libzstd directory that does not exist: refused, not dropped.
-if env -i HOME="$WORK" XDG_CACHE_HOME="$WORK/cache" PATH="$WORK/bin" \
-  CODETRACER_WASM_ZSTD_LIB_DIR="$WORK/no-such-zstd" \
-  bash -c "source '$WORK/rec/scripts/detect-trace-format.sh'" >/dev/null 2>&1; then
+if isolated "source '$WORK/rec/scripts/detect-trace-format.sh'" \
+  CODETRACER_WASM_ZSTD_LIB_DIR="$WORK/no-such-zstd" >/dev/null 2>&1; then
   fail "a CODETRACER_WASM_ZSTD_LIB_DIR that does not exist must fail the script"
 fi
 

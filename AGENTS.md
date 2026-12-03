@@ -14,17 +14,15 @@ just test
 
 This delegates to the Makefile which runs the full Go test suite.
 
-To run only the trace writer tests (pure Go, no FFI):
+To run only the trace writer tests (the cgo CTFS writer's; they link the
+trace-format-nim library the dev shell provides, and the recipe fails unless
+they actually ran):
 
 ```
 just test-tracewriter-go
 ```
 
-To run trace writer tests including Rust FFI:
-
-```
-just test-tracewriter
-```
+`just test-tracewriter` is an alias kept for older callers.
 
 # Codebase structure
 

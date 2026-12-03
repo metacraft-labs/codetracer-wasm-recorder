@@ -13,6 +13,14 @@ on:
       - 'site/**'
       - 'netlify.toml'
 
+# LOCAL DIVERGENCE from upstream wazero: every Go toolchain comes from this
+# repository's Nix dev shell (setup-dev-env + `dev-exec`), not from
+# actions/setup-go. The dev shell is what provides cgo and the CodeTracer trace
+# writer the recorder links, and its toolchains are cached in the shared
+# runner Nix store. `GO_VERSION` / `go-version` select a dev shell: the
+# default shell carries Go 1.24, the `go-floor` shell (flake.nix) wazero's
+# floor Go 1.22. macOS legs run on the self-hosted Apple-silicon pool.
+# Re-apply on any re-vendor.
 env:  # Update this prior to requiring a higher minor version in go.mod
   GO_VERSION: "1.24"
 
@@ -31,18 +39,28 @@ jobs:
     # wabt requires a later version of libc than what's installed on ubuntu-22.04.
     runs-on: ubuntu-latest
     steps:
-      - name: Install latest wast2json
-        run: |  # Needed for build.spectest. wabt includes wast2json.
-          wabt_version=1.0.34
-          wabt_url=https://github.com/WebAssembly/wabt/releases/download/${wabt_version}/wabt-${wabt_version}-ubuntu.tar.gz
-          curl -sSL ${wabt_url} | tar --strip-components 2 -C /usr/local/bin -xzf - wabt-${wabt_version}/bin/wast2json
-
+      # wast2json (needed for build.spectest) is wabt's, which the dev shell
+      # carries.
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
-        with:  # not cache: true as we also need to cache golint
-          cache: false
-          go-version: ${{ env.GO_VERSION }}
+      - name: Generate CI token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ steps.app-token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       - uses: actions/cache@v4
         with:
@@ -53,22 +71,25 @@ jobs:
             ~/go/bin
           key: check-${{ runner.os }}-go-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'Makefile') }}
 
-      - run: make build.spectest
+      - run: dev-exec make build.spectest
 
-      - run: make check
+      - run: dev-exec make check
 
   test:
-    name: ${{ matrix.platform.arch }}, ${{ matrix.platform.os }}, Go-${{ matrix.go-version }}
+    name: ${{ matrix.platform.arch }}, ${{ matrix.platform.name }}, Go-${{ matrix.go-version }}
     runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false  # don't fail fast as sometimes failures are arch/OS specific
       matrix:  # Use versions consistent with wazero's Go support policy.
         platform:
         - os: ubuntu-22.04
+          name: ubuntu-22.04
           arch: amd64
         - os: windows-2022
+          name: windows-2022
           arch: amd64
-        - os: macos-14
+        - os: [self-hosted, macos, arm64]
+          name: macos-arm64
           arch: arm64
         go-version:
           - "1.24"  # Current Go version
@@ -78,9 +99,49 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - name: Generate CI token
+        id: app-token
+        uses: actions/create-github-app-token@v1
         with:
-          go-version: ${{ matrix.go-version }}
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        if: runner.os != 'Windows'
+        with:
+          env-flavor: nix
+          nix-attr: ${{ matrix.go-version == '1.22' && 'go-floor' || '' }}
+          gh-token: ${{ steps.app-token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      # Windows has no Nix: the repro dev env stands in for the dev shell.
+      # It does not provision a pinned Go or the cgo toolchain there yet
+      # (codetracer-wasm-recorder repro.nim, "Platforms"): its `go` is
+      # whatever Go the runner has on PATH, and nothing provides the
+      # trace-writer library the recorder's cgo writer links. The version
+      # check below fails the leg loudly when the runner's Go is not the one
+      # the leg is named for; the leg is not expected to pass until that
+      # provisioning exists.
+      - name: Setup dev env (Windows)
+        if: runner.os == 'Windows'
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ steps.app-token.outputs.token }}
+
+      # The dev env must supply the Go this leg is named for. On Windows the
+      # repro dev env's `go` comes from PATH, so without this check both
+      # go-version legs could silently test the same runner Go.
+      - name: Check the dev env's Go is Go-${{ matrix.go-version }}
+        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_WANTED}[. ]"
+        env:
+          GO_WANTED: ${{ matrix.go-version }}
 
       # Ensure the pagefile is large enough to execute tests like TestStore_hammer_close on Windows.
       - name: configure Pagefile
@@ -93,11 +154,11 @@ jobs:
 
       # Run -race could be really slow without -short, so run them together on this workflow.
       # Since -short is not added in the scratch tests, all the tests are run in CI in practice.
-      - run: make test go_test_options='-timeout 20m -race -short'
+      - run: dev-exec make test go_test_options='-timeout 20m -race -short'
 
       - name: "Generate coverage report"  # only once (not per OS)
         if: runner.os == 'Linux'
-        run: make coverage
+        run: dev-exec make coverage
 
       - name: "Upload coverage report"  # only on a mainline push and only once (not per OS)
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && runner.os == 'Linux'
@@ -127,17 +188,35 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - name: Generate CI token
+        id: app-token
+        uses: actions/create-github-app-token@v1
         with:
-          go-version: ${{ matrix.go-version }}
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
 
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          nix-attr: ${{ matrix.go-version == '1.22' && 'go-floor' || '' }}
+          gh-token: ${{ steps.app-token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      # The dev shell exports CGO_ENABLED=1 for the trace writer, which would
+      # override a step-level CGO_ENABLED, so the cross build sets it inside.
       - name: Build test binaries
         run: |
-          go list -f '{{.Dir}}' ./... | egrep -v 'spectest' | xargs -Ipkg go test pkg -c -o pkg.test
-          go build -o wazerocli ./cmd/wazero
+          dev-exec env GOARCH="$GOARCH" CGO_ENABLED=0 bash -c '
+            go list -f "{{.Dir}}" ./... | egrep -v spectest | xargs -Ipkg go test pkg -c -o pkg.test
+            go build -o wazerocli ./cmd/wazero'
         env:
           GOARCH: ${{ matrix.platform.arch }}
-          CGO_ENABLED: 0
 
       - name: Set up QEMU
         if: ${{ matrix.platform.qemu }}
@@ -173,10 +252,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Generate CI token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ steps.app-token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      # Upstream used whatever Go the runner image carried; the dev shell's Go
+      # is pinned. A cross build has no cgo (plain `go` turns it off when
+      # GOOS differs), so CGO_ENABLED=0 undoes the dev shell's export.
       - name: Build test binaries
         run: |
-          go list -f '{{.Dir}}' ./... | egrep -v 'imports|sysfs' | xargs -Ipkg go test pkg -c -o pkg.test
-          go build -o wazerocli ./cmd/wazero
+          dev-exec env GOOS="$GOOS" CGO_ENABLED=0 bash -c '
+            go list -f "{{.Dir}}" ./... | egrep -v "imports|sysfs" | xargs -Ipkg go test pkg -c -o pkg.test
+            go build -o wazerocli ./cmd/wazero'
         env:
           GOOS: ${{ matrix.os.name }}
 
@@ -213,10 +315,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Generate CI token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ steps.app-token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      # As in test_bsd: the dev shell's Go, cross-built without cgo.
       - name: Build test binaries
         run: |
-          go list -f '{{.Dir}}' ./... | egrep -v 'imports|sysfs' | xargs -Ipkg go test pkg -c -o pkg.test
-          go build -o wazerocli ./cmd/wazero
+          dev-exec env GOOS="$GOOS" CGO_ENABLED=0 bash -c '
+            go list -f "{{.Dir}}" ./... | egrep -v "imports|sysfs" | xargs -Ipkg go test pkg -c -o pkg.test
+            go build -o wazerocli ./cmd/wazero'
           envsubst < ./.github/actions/vmactions/template.yml > ./.github/actions/vmactions/action.yml
         env:
           GOOS: ${{ matrix.os.name }}
@@ -234,22 +357,43 @@ jobs:
   # This ensures that internal/integration_test/fuzz is runnable, and is not intended to
   # run full-length fuzzing while trying to find low-hanging frontend bugs.
   fuzz:
-    name: Minimal Fuzzing (${{ matrix.platform.os }}, ${{ matrix.platform.arch }})
+    name: Minimal Fuzzing (${{ matrix.platform.name }}, ${{ matrix.platform.arch }})
     runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false  # don't fail fast as sometimes failures are arch/OS specific
       matrix:  # Use versions consistent with wazero's Go support policy.
         platform:
           - os: ubuntu-22.04
+            name: ubuntu-22.04
             arch: amd64
-          - os: macos-14
+          - os: [self-hosted, macos, arm64]
+            name: macos-arm64
             arch: arm64
 
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+
+      # The `fuzz` dev shell: the default shell plus the nightly Rust and
+      # cargo-fuzz `make fuzz` needs (flake.nix).
+      - name: Generate CI token
+        id: app-token
+        uses: actions/create-github-app-token@v1
         with:
-          go-version: ${{ env.GO_VERSION }}
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          nix-attr: fuzz
+          gh-token: ${{ steps.app-token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       - uses: actions/cache@v4
         id: cache
@@ -264,14 +408,12 @@ jobs:
             internal/integration_test/fuzz/target
             internal/integration_test/fuzz/fuzz/artifacts
             internal/integration_test/fuzz/fuzz/corpus
-          key: build-fuzz-${{ matrix.platform.os }}-${{ matrix.platform.arch }}-go-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'Makefile', '**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
+          key: build-fuzz-${{ matrix.platform.name }}-${{ matrix.platform.arch }}-go-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'Makefile', '**/Cargo.lock', '**/Cargo.toml', '**/*.rs', 'flake.lock') }}
 
-      - run: cargo install cargo-fuzz
-        if: steps.cache.outputs.cache-hit != 'true'
       # Run fuzzing only for a minute, not a full-length intensive one, but 60 seconds seems enough to find minor "front-end"
       # bugs which might exist in binary parser, validation, or instantiation phase while not pressuring CI jobs.
-      - run: make fuzz fuzz_timeout_seconds=60
+      - run: dev-exec make fuzz fuzz_timeout_seconds=60
         if: ${{ github.event_name  == 'pull_request' }}
       # Run a bit longer on main branch push!
-      - run: make fuzz fuzz_timeout_seconds=180
+      - run: dev-exec make fuzz fuzz_timeout_seconds=180
         if: ${{ github.event_name  == 'push' }}

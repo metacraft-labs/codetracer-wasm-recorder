@@ -12,6 +12,12 @@
     # The CTFS trace writer's C FFI (`packages.trace-writer-ffi`), which the
     # cgo writer in `tracewriter/ctfs_writer.go` links.
     codetracer-trace-format-nim.url = "github:metacraft-labs/codetracer-trace-format-nim/agents";
+    # Older Go releases the upstream workflows test with, which the main
+    # nixpkgs (25.11) no longer carries and 24.11 still does: wazero's floor
+    # Go 1.22 (go.mod's `go 1.22.0`) for the `go-floor` dev shell, and Go 1.23,
+    # the newest TinyGo 0.35 supports, for the `go-1-23` dev shell. Only those
+    # two Go packages are taken from it.
+    nixpkgs-go-floor.url = "github:NixOS/nixpkgs/nixos-24.11";
   };
 
   outputs =
@@ -130,6 +136,16 @@
             fi
             unset _own_repo_root
           '';
+          shellArgs = {
+            inherit
+              pkgs
+              self'
+              inputs'
+              preCommit
+              ownRepoOnly
+              installGitHooks
+              ;
+          };
         in
         {
           checks.pre-commit-check = preCommit;
@@ -150,16 +166,33 @@
             touch $out
           '';
 
-          devShells.default = import ./shell.nix {
-            inherit
-              pkgs
-              self'
-              inputs'
-              preCommit
-              ownRepoOnly
-              installGitHooks
-              ;
-          };
+          devShells.default = import ./shell.nix shellArgs;
+
+          # The default shell with wazero's floor Go in place of the current
+          # one: the upstream workflows test both (`go-version` matrices).
+          devShells.go-floor = import ./shell.nix (
+            shellArgs // { go = inputs'.nixpkgs-go-floor.legacyPackages.go_1_22; }
+          );
+
+          # The default shell with Go 1.23: the upstream TinyGo integration
+          # jobs build and run their test binaries against its standard
+          # library (TinyGo 0.35 supports Go up to 1.23).
+          devShells.go-1-23 = import ./shell.nix (
+            shellArgs // { go = inputs'.nixpkgs-go-floor.legacyPackages.go_1_23; }
+          );
+
+          # The default shell with a nightly Rust and cargo-fuzz, which
+          # `make fuzz` (the upstream `fuzz` workflow job) runs: `cargo fuzz`
+          # builds with nightly-only sanitizer-coverage flags. The nightly is
+          # the one the pinned fenix input records.
+          devShells.fuzz = import ./shell.nix (
+            shellArgs
+            // {
+              rustToolchain = inputs'.fenix.packages.minimal.toolchain;
+              extraPackages = [ pkgs.cargo-fuzz ];
+              runtimeLibraries = [ pkgs.stdenv.cc.cc.lib ];
+            }
+          );
 
           # Default package: the recording-capable wazero, with the CTFS
           # writer linked from the trace-format FFI.

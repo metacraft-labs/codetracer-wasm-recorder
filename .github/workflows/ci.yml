@@ -2,15 +2,14 @@
 #
 # This workflow runs on every push/PR and validates:
 #   1. Go linting (go vet + nixfmt)
-#   2. Pure-Go tests (no sibling repos needed)
-#   3. Tracewriter FFI tests (requires codetracer-trace-format sibling)
-#   4. Nix flake build verification
+#   2. Tracewriter tests (cgo; link the codetracer-trace-format-nim sibling's
+#      writer library)
+#   3. Nix flake build verification
 #
 # POLICY: All CI steps should be reproducible locally via `just` targets.
 # Local equivalents:
 #   just lint
-#   just test-tracewriter-go
-#   just test-tracewriter        (requires FFI library from sibling)
+#   just test-tracewriter-go     (cgo; requires the FFI library from the sibling)
 #   just nix-build
 
 name: CI
@@ -67,7 +66,7 @@ jobs:
       - name: Lint
         run: dev-exec just lint
 
-      - name: Pure-Go tracewriter tests
+      - name: Tracewriter tests (cgo)
         run: dev-exec just test-tracewriter-go
 
       - name: Build ct-print

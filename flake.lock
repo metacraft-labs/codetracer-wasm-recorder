@@ -271,12 +271,15 @@
           "codetracer-toolchains",
           "nixpkgs"
         ],
-        "pre-commit-hooks": "pre-commit-hooks_3"
+        "pre-commit-hooks": "pre-commit-hooks_3",
+        "standard-hooks-src": "standard-hooks-src"
       },
       "locked": {
+        "lastModified": 1795870100,
+        "narHash": "sha256-Omt+RBjr8d3tVWgMzuViRi6P+T6rqkt/80VGjwWEwvQ=",
         "owner": "metacraft-labs",
         "repo": "codetracer-trace-format-nim",
-        "rev": "808ffdb4507634c3aba0661d96cbc353420ed856",
+        "rev": "4fc50473f0482579959bc60232e8dfbae0b59f86",
         "type": "github"
       },
       "original": {
@@ -1493,7 +1496,9 @@
           "nixos-modules",
           "nixpkgs"
         ],
-        "spectrum": "spectrum"
+        "spectrum": [
+          "codetracer-trace-format-nim"
+        ]
       },
       "locked": {
         "lastModified": 1773018425,
@@ -2195,6 +2200,22 @@
         "type": "github"
       }
     },
+    "nixpkgs-go-floor": {
+      "locked": {
+        "lastModified": 1751274312,
+        "narHash": "sha256-/bVBlRpECLVzjV19t5KMdMFWSwKLtb5RyXdjz3LJT+g=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "50ab793786d9de88ee30ec4e4c24fb4236fc2674",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-24.11",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "nixpkgs-lib": {
       "locked": {
         "lastModified": 1754788789,
@@ -2481,6 +2502,7 @@
         "fenix": "fenix_3",
         "flake-parts": "flake-parts_6",
         "nixpkgs": "nixpkgs_9",
+        "nixpkgs-go-floor": "nixpkgs-go-floor",
         "pre-commit-hooks": "pre-commit-hooks_4"
       }
     },
@@ -2610,20 +2632,21 @@
         "type": "github"
       }
     },
-    "spectrum": {
+    "standard-hooks-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1772189877,
-        "narHash": "sha256-i1p90Rgssb//aNiTDFq46ZG/fk3LmyRLChtp/9lddyA=",
-        "ref": "refs/heads/main",
-        "rev": "fe39e122d898f66e89ffa17d4f4209989ccb5358",
-        "revCount": 1255,
-        "type": "git",
-        "url": "https://spectrum-os.org/git/spectrum"
+        "lastModified": 1791010525,
+        "narHash": "sha256-wTBTyTJwShLWCUShUsFS35ck5VygVJbVvJtRoyV+hIc=",
+        "owner": "metacraft-labs",
+        "repo": "devops-modules",
+        "rev": "c8ef41d446e211892fe9775182b43d5d517554ac",
+        "type": "github"
       },
       "original": {
-        "type": "git",
-        "url": "https://spectrum-os.org/git/spectrum"
+        "owner": "metacraft-labs",
+        "repo": "devops-modules",
+        "rev": "c8ef41d446e211892fe9775182b43d5d517554ac",
+        "type": "github"
       }
     },
     "systems": {

@@ -114,7 +114,7 @@ pre-built `codetracer-trace-format-nim` derivation to `wazero.nix`.
 
 ```bash
 just test                  # full upstream wazero test suite + cgo CTFS writer
-just test-tracewriter-go   # tracewriter package tests (currently empty)
+just test-tracewriter-go   # tracewriter package tests (cgo CTFS writer)
 just check-all             # lint + tracewriter tests + CLI convention check
 just cross-test            # WASM flow integration tests against sibling codetracer
 ```

@@ -8,16 +8,29 @@ name: CI (reprobuild)
 # than replacing them, and it takes over only once it has proved itself
 # on every supported host.
 #
-# Go / cgo scoping: this recorder is a Go module whose CTFS writer is
-# implemented twice, gated by the `cgo` build tag (see `repro.nim`'s
-# header and `tracewriter/ctfs_writer{,_stub}.go`). The reprobuild
-# recipe deliberately targets the PURE-GO build (`CGO_ENABLED=0`, the
-# `!cgo` stub). The cgo FFI recording path — which links the Rust
-# `codetracer_trace_writer_ffi` library from the sibling
-# `codetracer-trace-format-nim` repo — stays covered by the existing
-# `ci.yml` job (`cargo build -p codetracer_trace_writer_ffi --release`
-# then `CGO_ENABLED=1 go test ./tracewriter/`). It is intentionally out
-# of scope here.
+# Scope: `repro build` and `repro test` do what `just build` and
+# `just test` do (see `repro.nim`'s header): the cgo build that links the
+# codetracer-trace-format-nim CTFS writer, and every test of `make test` plus
+# the detect-script test, with the writer library, `ct-print` and the wasm
+# fixtures built as typed edges. The two `just` steps below then run the
+# legacy path in the same env, so a divergence between the surfaces shows up
+# in one run.
+#
+# Known red legs, made explicit rather than skipped:
+#   * Linux `repro build` / `repro test` under `--tool-provisioning=nix`: the
+#     trace-writer and ct-print compiles that codetracer-trace-format-nim's
+#     constructors return use the C compiler the Nix-provisioned `nim` names
+#     in CC, not the SDK compiler wrapper this graph passes them, so
+#     `zstd.h` is not found.
+#   * Linux `repro test`: with the pinned reprobuild the cgo test binaries no
+#     longer die with SIGTRAP under the monitor shim, but one that starts a
+#     subprocess exits 0 at that point without running its tests (an open
+#     reprobuild defect). The test census fails those edges instead of
+#     letting them pass. The same commands pass outside the monitor.
+#     macOS has not been measured with this reprobuild.
+#   * Windows: the cgo edges fail with a capability-unavailable message, since
+#     reprobuild cannot provision a Windows Go/cgo toolchain yet, and
+#     `just build` / `just test` need the dev shell's trace writer.
 #
 # The `setup-dev-env` composite action accepts `env-flavor: reprobuild`
 # (the intended end state for every repo's CI dev env). When the
@@ -89,31 +102,27 @@ jobs:
 
       - name: repro build
         # Builds the conventional `default` collection declared in
-        # `repro.nim`: the pure-Go `wazero` CLI
-        # (`CGO_ENABLED=0 go build -o wazero ./cmd/wazero`). Verifies the
-        # primary shipping artefact materialises through the reprobuild
-        # engine identically to `just build`.
+        # `repro.nim`: the trace-writer library and the cgo `wazero` CLI
+        # (`go build -o wazero ./cmd/wazero`), as `just build` does in the
+        # dev shell.
         run: dev-exec repro build
 
       - name: repro test
-        # Materialises the `test` collection: the pure-Go writer test
-        # entry point (`CGO_ENABLED=0 go test ./tracewriter/ -v -run
-        # 'TestGoWriter'`), one-for-one with `just test-tracewriter-go`.
+        # Materialises the `test` collection: every test `just test` runs,
+        # as typed edges (`repro.nim`, "Inventory").
         run: dev-exec repro test
 
-      - name: just build (cross-check, pure-Go)
+      - name: just build (cross-check)
         # Re-runs the legacy `just build` path inside the same env so we
         # catch silent divergences between `repro build` outputs and what
-        # the Justfile produces today. `CGO_ENABLED=0` is pinned to match
-        # the reprobuild recipe's pure-Go scope (the cgo path is gated by
-        # ci.yml, which provisions the sibling FFI library).
-        run: dev-exec bash -c 'CGO_ENABLED=0 just build'
+        # the Justfile produces today.
+        if: ${{ !cancelled() }}
+        run: dev-exec just build
 
-      - name: just test-tracewriter-go (cross-check, pure-Go)
-        # The Justfile recipe `repro test` mirrors verbatim. `just test`
-        # (`make test` → full `go test ./...`) is NOT run here: it needs
-        # the cgo FFI library and is covered by ci.yml.
-        run: dev-exec just test-tracewriter-go
+      - name: just test (cross-check)
+        # The legacy `just test` path the `test` collection mirrors.
+        if: ${{ !cancelled() }}
+        run: dev-exec just test
 
       # Diagnostics on failure. Three things below are load-bearing:
       #

@@ -199,11 +199,25 @@ golangci_lint_goarch ?= $(shell go env GOARCH)
 lint: $(golangci_lint_path)
 	@GOARCH=$(golangci_lint_goarch) CGO_ENABLED=0 $(golangci_lint_path) run --timeout 5m -E testableexamples
 
+# The formatters see only the tracked tree's directories, never a hidden one:
+# `.repro/` holds the build engine's per-checkout tool store, which carries a
+# whole Go toolchain's sources (`tool-store/prefixes/go/...`), and formatting
+# it rewrote thousands of the toolchain's own files and failed `make check` on
+# its deliberately malformed compiler tests. No tracked Go or assembly source
+# lives under a hidden directory. `vendor/` is third-party code copied in by
+# `go mod vendor`, kept byte-identical to the module it came from, so neither
+# the directory list nor the file search descends into it.
+format_dirs := $(filter-out vendor/,$(shell ls -d */))
+format_find := find . \( -path './.*' -o -path ./vendor \) -prune -o -type f
+
 .PHONY: format
 format:
-	@go run $(gofumpt) -l -w .
-	@go run $(gosimports) -local github.com/tetratelabs/ -w $(shell find . -name '*.go' -type f)
-	@go run $(asmfmt) -w $(shell find . -name '*.s' -type f)
+	@go run $(gofumpt) -l -w *.go $(format_dirs)
+	@go run $(gosimports) -local github.com/tetratelabs/ -w $(shell $(format_find) -name '*.go' -print)
+# asmfmt formats Go assembly only. A `.s` under testdata is a fixture's source
+# in another assembler's syntax (pair_stats/wrap.s is LLVM WebAssembly
+# assembly), which asmfmt would rewrite.
+	@go run $(asmfmt) -w $(shell $(format_find) -name '*.s' -not -path '*/testdata/*' -print)
 
 .PHONY: check  # Pre-flight check for pull requests
 check:
@@ -212,30 +226,40 @@ check:
 # This makes sure the intepreter can be used. Most often the package that can
 # drift here is "platform" or "sysfs":
 #
+# Each of these is a cross build of the pure-Go code, so each sets
+# CGO_ENABLED=0. Go enables cgo for a cross build only when CGO_ENABLED=1 is
+# set explicitly (https://pkg.go.dev/cmd/cgo), and this repository's dev shell
+# sets it for the host build of the CTFS trace writer
+# (scripts/detect-trace-format.sh). Inherited here, it makes every target
+# below compile cgo (tracewriter, internal/ctfsffi, runtime/cgo) with the host
+# C compiler and fail: plan9, js and wasip1 have no cgo at all, and the other
+# targets would need a C cross toolchain this build does not have. Upstream
+# wazero relies on Go's default, which turns cgo off for these builds.
+#
 # Ensure we build on plan9. See #1578
-	@GOARCH=amd64 GOOS=plan9 go build ./...
+	@GOARCH=amd64 GOOS=plan9 CGO_ENABLED=0 go build ./...
 # Ensure we build on gojs. See #1526.
-	@GOARCH=wasm GOOS=js go build ./...
+	@GOARCH=wasm GOOS=js CGO_ENABLED=0 go build ./...
 # Ensure we build on wasip1. See #1526.
-	@GOARCH=wasm GOOS=wasip1 go build ./...
+	@GOARCH=wasm GOOS=wasip1 CGO_ENABLED=0 go build ./...
 # Ensure we build on aix. See #1723
-	@GOARCH=ppc64 GOOS=aix go build ./...
+	@GOARCH=ppc64 GOOS=aix CGO_ENABLED=0 go build ./...
 # Ensure we build on windows:
-	@GOARCH=amd64 GOOS=windows go build ./...
+	@GOARCH=amd64 GOOS=windows CGO_ENABLED=0 go build ./...
 # Ensure we build on an arbitrary operating system:
-	@GOARCH=amd64 GOOS=dragonfly go build ./...
+	@GOARCH=amd64 GOOS=dragonfly CGO_ENABLED=0 go build ./...
 # Ensure we build on solaris/illumos:
-	@GOARCH=amd64 GOOS=illumos go build ./...
-	@GOARCH=amd64 GOOS=solaris go build ./...
+	@GOARCH=amd64 GOOS=illumos CGO_ENABLED=0 go build ./...
+	@GOARCH=amd64 GOOS=solaris CGO_ENABLED=0 go build ./...
 # Ensure we build on linux arm for Dapr:
 #	gh release view -R dapr/dapr --json assets --jq 'first(.assets[] | select(.name = "daprd_linux_arm.tar.gz") | {url, downloadCount})'
-	@GOARCH=arm GOOS=linux go build ./...
+	@GOARCH=arm GOOS=linux CGO_ENABLED=0 go build ./...
 # Ensure we build on linux 386 for Trivy:
 #	gh release view -R aquasecurity/trivy --json assets --jq 'first(.assets[] | select(.name| test("Linux-32bit.*tar.gz")) | {url, downloadCount})'
-	@GOARCH=386 GOOS=linux go build ./...
+	@GOARCH=386 GOOS=linux CGO_ENABLED=0 go build ./...
 # Ensure we build on FreeBSD amd64 for Trivy:
 #	gh release view -R aquasecurity/trivy --json assets --jq 'first(.assets[] | select(.name| test("FreeBSD-64bit.*tar.gz")) | {url, downloadCount})'
-	@GOARCH=amd64 GOOS=freebsd go build ./...
+	@GOARCH=amd64 GOOS=freebsd CGO_ENABLED=0 go build ./...
 	@$(MAKE) lint golangci_lint_goarch=arm64
 	@$(MAKE) lint golangci_lint_goarch=amd64
 	@$(MAKE) format

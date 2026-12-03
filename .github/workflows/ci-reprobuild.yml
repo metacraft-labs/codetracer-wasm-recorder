@@ -17,9 +17,17 @@ name: CI (reprobuild)
 # in one run.
 #
 # Known red legs, made explicit rather than skipped:
-#   * Linux/macOS `repro test`: every cgo test binary dies with SIGTRAP under
-#     reprobuild's monitor shim (an open reprobuild defect); the same commands
-#     pass outside the monitor.
+#   * Linux `repro build` / `repro test` under `--tool-provisioning=nix`: the
+#     trace-writer and ct-print compiles that codetracer-trace-format-nim's
+#     constructors return use the C compiler the Nix-provisioned `nim` names
+#     in CC, not the SDK compiler wrapper this graph passes them, so
+#     `zstd.h` is not found.
+#   * Linux `repro test`: with the pinned reprobuild the cgo test binaries no
+#     longer die with SIGTRAP under the monitor shim, but one that starts a
+#     subprocess exits 0 at that point without running its tests (an open
+#     reprobuild defect). The test census fails those edges instead of
+#     letting them pass. The same commands pass outside the monitor.
+#     macOS has not been measured with this reprobuild.
 #   * Windows: the cgo edges fail with a capability-unavailable message, since
 #     reprobuild cannot provision a Windows Go/cgo toolchain yet, and
 #     `just build` / `just test` need the dev shell's trace writer.

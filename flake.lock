@@ -275,11 +275,11 @@
         "standard-hooks-src": "standard-hooks-src"
       },
       "locked": {
-        "lastModified": 1794404852,
-        "narHash": "sha256-tCM4iOit2zNMi8e4BS9RxdLQMtA5+L/T9G19dCBezUQ=",
+        "lastModified": 1795870100,
+        "narHash": "sha256-Omt+RBjr8d3tVWgMzuViRi6P+T6rqkt/80VGjwWEwvQ=",
         "owner": "metacraft-labs",
         "repo": "codetracer-trace-format-nim",
-        "rev": "30bf1a17decefeadb23606bb8c1af5fe56a5d264",
+        "rev": "4fc50473f0482579959bc60232e8dfbae0b59f86",
         "type": "github"
       },
       "original": {
@@ -1496,7 +1496,9 @@
           "nixos-modules",
           "nixpkgs"
         ],
-        "spectrum": "spectrum"
+        "spectrum": [
+          "codetracer-trace-format-nim"
+        ]
       },
       "locked": {
         "lastModified": 1773018425,
@@ -2611,22 +2613,6 @@
         "owner": "oxalica",
         "repo": "rust-overlay",
         "type": "github"
-      }
-    },
-    "spectrum": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1772189877,
-        "narHash": "sha256-i1p90Rgssb//aNiTDFq46ZG/fk3LmyRLChtp/9lddyA=",
-        "ref": "refs/heads/main",
-        "rev": "fe39e122d898f66e89ffa17d4f4209989ccb5358",
-        "revCount": 1255,
-        "type": "git",
-        "url": "https://spectrum-os.org/git/spectrum"
-      },
-      "original": {
-        "type": "git",
-        "url": "https://spectrum-os.org/git/spectrum"
       }
     },
     "standard-hooks-src": {

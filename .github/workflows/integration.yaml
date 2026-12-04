@@ -594,7 +594,9 @@ jobs:
           key: integration-test-libsodium-${{ runner.os }}-go-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'Makefile') }}
 
       - name: Download test binaries
-        run: make libsodium
+        # The dev shell supplies `make` (the self-hosted macOS runner has none
+        # on its PATH); curl and jq come from the runner, as before.
+        run: dev-exec make libsodium
 
       - name: Run test binaries
         run: dev-exec go test ./internal/integration_test/libsodium -bench=. -benchtime=1x

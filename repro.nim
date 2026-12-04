@@ -405,9 +405,14 @@ package codetracer_wasm_recorder:
       # ct-print"). ``buildSharedLib`` / ``buildCtPrint`` require the Nim
       # dependency directories absolute and existing, and declare them as
       # inputs of their edges.
+      # The provider also runs this body once while it starts up, with no
+      # project root to resolve them against; nothing that pass registers
+      # is kept, so it gets no directories instead of relative ones the
+      # constructors would refuse.
       var writerNimDependencyDirs: seq[string] = @[]
-      for dependencyRoot in writerNimDependencyRoots:
-        writerNimDependencyDirs.add(normalizedPath(root / dependencyRoot))
+      if not providerStartupBodyActive():
+        for dependencyRoot in writerNimDependencyRoots:
+          writerNimDependencyDirs.add(normalizedPath(root / dependencyRoot))
       let writerLibrary = buildSharedLib(nimRoot,
         compilerSdkRefs = @["recorder-cc-sdk"],
         nimDependencyDirs = writerNimDependencyDirs)

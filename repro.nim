@@ -140,9 +140,11 @@
 ##
 ## **Tool provisioning.** ``defaultToolProvisioning "path"``: ``git``,
 ## ``bash``, ``sh`` and the coreutils the detect-script test links come from
-## ``PATH`` (the dev shell on Linux/macOS, the runner on Windows). The SDK
-## and ``nim`` are not on the dev shell's ``PATH``, so path mode realizes
-## them from their Nix expressions.
+## ``PATH`` (the dev shell on Linux/macOS, the runner on Windows). Path
+## mode takes a tool from ``PATH`` only, and the SDK and ``nim`` are not on
+## the dev shell's ``PATH``, so the committed ``repro-tool-provisioning.toml``
+## overrides them to ``nix`` on Linux and macOS: they are realized from their
+## Nix expressions there, by every checkout and in CI alike.
 
 import std/os
 import repro_project_dsl

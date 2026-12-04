@@ -66,17 +66,19 @@ jobs:
       - name: Lint
         run: dev-exec just lint
 
-      - name: Tracewriter tests (cgo)
-        run: dev-exec just test-tracewriter-go
-
       - name: Build ct-print
-        # The recorder tests decode recorded traces with ct-print from the
-        # trace-format-nim sibling, built in that sibling's own dev shell (the
-        # same way the shell hook builds its static library, which the tests
-        # link through cgo).
+        # The tracewriter and recorder tests decode recorded traces with
+        # ct-print from the trace-format-nim sibling, built in that sibling's
+        # own dev shell (the same way the shell hook builds its static
+        # library, which the tests link through cgo). It precedes the
+        # tracewriter tests: TestCtfsWriterStoresEveryEventKindExactly needs
+        # it, and the census fails that test's skip.
         run: |
           cd ../codetracer-trace-format-nim
           nix develop --command nimble buildCtPrint
+
+      - name: Tracewriter tests (cgo)
+        run: dev-exec just test-tracewriter-go
 
       - name: Test
         run: dev-exec just test

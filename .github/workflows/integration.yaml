@@ -155,7 +155,13 @@ jobs:
       # The dev env must supply the Go this job is named for (on Windows its
       # `go` comes from the runner's PATH).
       - name: Check the dev env's Go is Go-${{ env.GO_VERSION }}
-        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_WANTED}[. ]"
+        # Captured, not piped through `tee /dev/stderr`: Git for Windows
+        # bash has no /dev/stderr there, and with pipefail tee's failure
+        # failed the step before the check ran.
+        run: |
+          go_version="$(dev-exec go version)"
+          printf '%s\n' "$go_version"
+          grep -q -- " go${GO_WANTED}[. ]" <<<"$go_version"
         env:
           GO_WANTED: ${{ env.GO_VERSION }}
 
@@ -215,7 +221,13 @@ jobs:
 
       - name: Check the dev env's Go is Go-${{ env.TINYGO_GO_VERSION }}
         if: steps.binary-cache.outputs.cache-hit != 'true'
-        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_WANTED}[. ]"
+        # Captured, not piped through `tee /dev/stderr`: Git for Windows
+        # bash has no /dev/stderr there, and with pipefail tee's failure
+        # failed the step before the check ran.
+        run: |
+          go_version="$(dev-exec go version)"
+          printf '%s\n' "$go_version"
+          grep -q -- " go${GO_WANTED}[. ]" <<<"$go_version"
         env:
           GO_WANTED: ${{ env.TINYGO_GO_VERSION }}
 
@@ -298,7 +310,13 @@ jobs:
       # runner's Go happens to be Go 1.23: the Windows dev env provisions no Go
       # of its own).
       - name: Check the dev env's Go is Go-${{ env.TINYGO_GO_VERSION }}
-        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_WANTED}[. ]"
+        # Captured, not piped through `tee /dev/stderr`: Git for Windows
+        # bash has no /dev/stderr there, and with pipefail tee's failure
+        # failed the step before the check ran.
+        run: |
+          go_version="$(dev-exec go version)"
+          printf '%s\n' "$go_version"
+          grep -q -- " go${GO_WANTED}[. ]" <<<"$go_version"
         env:
           GO_WANTED: ${{ env.TINYGO_GO_VERSION }}
 
@@ -363,7 +381,13 @@ jobs:
       # The dev env must supply the Go this job is named for (on Windows its
       # `go` comes from the runner's PATH).
       - name: Check the dev env's Go is Go-${{ env.GO_VERSION }}
-        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_WANTED}[. ]"
+        # Captured, not piped through `tee /dev/stderr`: Git for Windows
+        # bash has no /dev/stderr there, and with pipefail tee's failure
+        # failed the step before the check ran.
+        run: |
+          go_version="$(dev-exec go version)"
+          printf '%s\n' "$go_version"
+          grep -q -- " go${GO_WANTED}[. ]" <<<"$go_version"
         env:
           GO_WANTED: ${{ env.GO_VERSION }}
 
@@ -477,7 +501,13 @@ jobs:
       # repro dev env's `go` comes from PATH, so without this check both
       # go-version legs could silently test the same runner Go.
       - name: Check the dev env's Go is Go-${{ matrix.go-version }}
-        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_WANTED}[. ]"
+        # Captured, not piped through `tee /dev/stderr`: Git for Windows
+        # bash has no /dev/stderr there, and with pipefail tee's failure
+        # failed the step before the check ran.
+        run: |
+          go_version="$(dev-exec go version)"
+          printf '%s\n' "$go_version"
+          grep -q -- " go${GO_WANTED}[. ]" <<<"$go_version"
         env:
           GO_WANTED: ${{ matrix.go-version }}
 

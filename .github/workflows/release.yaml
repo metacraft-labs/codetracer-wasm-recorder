@@ -57,7 +57,13 @@ jobs:
           gh-token: ${{ steps.app-token.outputs.token }}
 
       - name: Check the dev env's Go is GO_VERSION
-        run: dev-exec go version | tee /dev/stderr | grep -q -- " go${GO_VERSION}[. ]"
+        # Captured, not piped through `tee /dev/stderr`: Git for Windows
+        # bash has no /dev/stderr there, and with pipefail tee's failure
+        # failed the step before the check ran.
+        run: |
+          go_version="$(dev-exec go version)"
+          printf '%s\n' "$go_version"
+          grep -q -- " go${GO_VERSION}[. ]" <<<"$go_version"
 
       - uses: actions/cache@v4
         with:

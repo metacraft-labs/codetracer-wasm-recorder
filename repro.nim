@@ -118,7 +118,8 @@
 ## sibling checkouts ``../nim-stew`` and ``../nim-results``
 ## (``nimDependencyDirs``); with those given the compile also passes
 ## ``--noNimblePath``, so it reads nothing from the host's ``~/.nimble``.
-## ``repro.lock`` pins both siblings and the trace-format-nim revision.
+## ``repro.lock`` pins both siblings and the trace-format-nim revision,
+## because the ``pinned:`` block of the package names them.
 ##
 ## **The compiler SDK.** ``test_sdk_tools.nim``: Go 1.24, fenix stable
 ## ``rustc`` with the ``wasm32-wasip1`` standard library, and the native C
@@ -287,6 +288,33 @@ package codetracer_wasm_recorder:
     # package now declares its platform.
     when defined(windows):
       "chocolatey"
+
+  # The siblings CI clones next to the checkout, at the revision repro.lock
+  # pins for each (setup-dev-env and clone-siblings refuse a sibling the
+  # lock does not pin). None is named in `uses:`, because none is a tool the
+  # build provisions, so `pinned:` records each one in the lock at a fixed
+  # revision instead. A sibling left out here is dropped from the lock by
+  # the next refresh, and CI then has no revision to clone it at. The names
+  # are the bare repository names the lock's `deps` use.
+  pinned:
+    # Cloned through `.github/sibling-repos`, which every workflow that runs
+    # setup-dev-env without its own `siblings:` list reads. This recipe imports
+    # `../codetracer-trace-format-nim/build_writer_artifacts` and builds the
+    # writer and ct-print from that checkout, against `../nim-stew` and
+    # `../nim-results` (`writerNimDependencyRoots`); the dev shell's
+    # scripts/detect-trace-format.sh builds the writer from the same
+    # checkout. codetracer-trace-format is the cross-repo tests' pin too.
+    "codetracer-trace-format"
+    "codetracer-trace-format-nim"
+    "nim-stew"
+    "nim-results"
+    # Cloned by cross-repo-tests.yml, which builds codetracer's db-backend
+    # and runs its WASM flow tests against this repository's wazero.
+    # codetracer is cloned at the lock's revision unless the run names an
+    # explicit `codetracer_ref`; db-backend's build compiles the MCR
+    # emulator from codetracer-native-recorder.
+    "codetracer"
+    "codetracer-native-recorder"
 
   # The primary shipping artefact. The on-disk binary is ``wazero`` (the
   # one documented exception to the ``codetracer-<lang>-recorder`` naming

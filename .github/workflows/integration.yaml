@@ -20,7 +20,8 @@ defaults:
 # LOCAL DIVERGENCE from upstream wazero: every Go toolchain comes from this
 # repository's Nix dev shell (setup-dev-env + `dev-exec`), not from
 # actions/setup-go: the default shell for Go 1.24, `go-floor` for 1.22 and
-# `go-1-23` for the TinyGo jobs (flake.nix). Zig, Binaryen, TinyGo and Python
+# `go-1-23` for the TinyGo jobs (flake.nix). The wasi-testsuite job takes
+# Python from the dev shell too, except on Windows. Zig, Binaryen and TinyGo
 # are still installed as upstream does. macOS legs run on the self-hosted
 # Apple-silicon pool. Re-apply on any re-vendor.
 env:  # Update this prior to requiring a higher minor version in go.mod
@@ -429,26 +430,43 @@ jobs:
           ref: c9c751586fd86b321d595bbef13f2c7403cfdbc5
           path: wasi-testsuite
 
-      - name: Initialize Python environment
+      # Python comes from the dev shell (shell.nix, with the runner's one
+      # requirement, colorama) on the legs that have Nix: the self-hosted macOS
+      # runner has no actions/setup-python tool cache ("mkdir: cannot create
+      # directory '/Users/runner'"). Windows has no Nix, so that leg keeps
+      # upstream's setup-python and pip install.
+      - name: Initialize Python environment (Windows)
+        if: runner.os == 'Windows'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11' # latest version of python 3
           cache: pip
 
-      - name: Install dependencies
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
         working-directory: wasi-testsuite/test-runner
         run: |
           python3 -m pip install -r requirements.txt
 
+      # `dev-exec` runs from the checkout root, where the dev shell's flake
+      # and shellHook resolve (wasi-testsuite is its own git checkout, which
+      # would stop the flake lookup), and changes into wasi-testsuite itself.
       - name: Run all wasi-testsuite
-        working-directory: wasi-testsuite
         run: |
-          python3 test-runner/wasi_test_runner.py \
-            -t ./tests/assemblyscript/testsuite/ \
-            ./tests/c/testsuite/ \
-            ./tests/rust/testsuite/ \
-            -f ../.github/wasi_testsuite_skip.json \
+          args=(
+            test-runner/wasi_test_runner.py
+            -t ./tests/assemblyscript/testsuite/
+            ./tests/c/testsuite/
+            ./tests/rust/testsuite/
+            -f ../.github/wasi_testsuite_skip.json
             -r ../.github/wasi_testsuite_adapter.py
+          )
+          if [ "$RUNNER_OS" = Windows ]; then
+            cd wasi-testsuite
+            python3 "${args[@]}"
+          else
+            dev-exec bash -c 'cd wasi-testsuite && exec python3 "$@"' bash "${args[@]}"
+          fi
 
   go_tests:
     # Due to the embedding of the GOROOT of the building env(https://github.com/golang/go/blob/3c59639b902fada0a2e5a6a35bafd10fc9183b89/src/os/os_test.go#L112),

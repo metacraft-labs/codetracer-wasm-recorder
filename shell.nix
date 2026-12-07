@@ -77,6 +77,12 @@ mkShell {
     # `just lint-nix`. From the pinned nixpkgs, so the check does not depend
     # on whether (and which) nixfmt the host happens to have.
     nixfmt
+    # The wasi-testsuite job's test runner (WebAssembly/wasi-testsuite
+    # `test-runner/`, whose only requirement is colorama) and
+    # `.github/wasi_testsuite_adapter.py`. From the pinned nixpkgs, so the
+    # CI legs that have Nix take Python from here rather than from
+    # actions/setup-python's tool cache, which a self-hosted runner lacks.
+    (python3.withPackages (ps: [ ps.colorama ]))
 
     figlet
   ]

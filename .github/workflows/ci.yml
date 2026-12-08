@@ -2,15 +2,14 @@
 #
 # This workflow runs on every push/PR and validates:
 #   1. Go linting (go vet + nixfmt)
-#   2. Pure-Go tests (no sibling repos needed)
-#   3. Tracewriter FFI tests (requires codetracer-trace-format sibling)
-#   4. Nix flake build verification
+#   2. Tracewriter tests (cgo; link the codetracer-trace-format-nim sibling's
+#      writer library)
+#   3. Nix flake build verification
 #
 # POLICY: All CI steps should be reproducible locally via `just` targets.
 # Local equivalents:
 #   just lint
-#   just test-tracewriter-go
-#   just test-tracewriter        (requires FFI library from sibling)
+#   just test-tracewriter-go     (cgo; requires the FFI library from the sibling)
 #   just nix-build
 
 name: CI
@@ -58,6 +57,8 @@ jobs:
         with:
           env-flavor: nix
           gh-token: ${{ steps.app-token.outputs.token }}
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}
@@ -67,17 +68,19 @@ jobs:
       - name: Lint
         run: dev-exec just lint
 
-      - name: Pure-Go tracewriter tests
-        run: dev-exec just test-tracewriter-go
-
       - name: Build ct-print
-        # The recorder tests decode recorded traces with ct-print from the
-        # trace-format-nim sibling, built in that sibling's own dev shell (the
-        # same way the shell hook builds its static library, which the tests
-        # link through cgo).
+        # The tracewriter and recorder tests decode recorded traces with
+        # ct-print from the trace-format-nim sibling, built in that sibling's
+        # own dev shell (the same way the shell hook builds its static
+        # library, which the tests link through cgo). It precedes the
+        # tracewriter tests: TestCtfsWriterStoresEveryEventKindExactly needs
+        # it, and the census fails that test's skip.
         run: |
           cd ../codetracer-trace-format-nim
           nix develop --command nimble buildCtPrint
+
+      - name: Tracewriter tests (cgo)
+        run: dev-exec just test-tracewriter-go
 
       - name: Test
         run: dev-exec just test
@@ -105,6 +108,8 @@ jobs:
         with:
           env-flavor: nix
           gh-token: ${{ steps.app-token.outputs.token }}
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}

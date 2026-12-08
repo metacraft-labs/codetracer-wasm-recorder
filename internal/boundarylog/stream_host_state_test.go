@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tetratelabs/wazero"
@@ -194,12 +195,17 @@ func TestSnapshotsAreDerivedDuringAnImportedMemoryRecording(t *testing.T) {
 	live := vaultApplyRecording
 	ctx, rt, compiled, rec := streamHarness(t, vaultApplyWasm, live)
 
+	// `taken` is appended to on the replay goroutine while the producer
+	// goroutine samples how many snapshots exist, so the sample reads a
+	// separate atomic count, as TestSnapshotsAreEmittedWhileTheStreamIsStillArriving
+	// does; reading len(taken) there is a data race (`go test -race`).
 	var taken []int
+	var takenCount atomic.Int64
 	pr, pw := io.Pipe()
 	producer := &pipeProducer{
 		w:       pw,
 		chunks:  boundarylog.StreamChunksForRecording(t, live),
-		observe: func() int { return len(taken) },
+		observe: func() int { return int(takenCount.Load()) },
 	}
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -216,6 +222,7 @@ func TestSnapshotsAreDerivedDuringAnImportedMemoryRecording(t *testing.T) {
 			require.True(t, snap.MemoryBytes > 0,
 				"a snapshot of an imported-memory module must carry its memory")
 			taken = append(taken, point)
+			takenCount.Add(1)
 			return nil
 		},
 	}, boundarylog.NewStreamReader(pr))

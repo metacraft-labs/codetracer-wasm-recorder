@@ -532,30 +532,44 @@ func doRun(args []string, stdOut io.Writer, stdErr logging.Writer) int {
 			stylusFailed = true
 		}
 
-		res, err := module.ExportedFunction("user_entrypoint").Call(ctx, arg)
-		if err != nil {
-			fmt.Fprintf(stdErr, "error executing stylus entrypoint: %v\n", err)
+		// A module with no `user_entrypoint` is not a Stylus contract's
+		// module: most likely the crate's `export-abi` binary, built into
+		// the same folder as its cdylib. `ExportedFunction` answers nil
+		// for it, and calling that nil used to crash the process — a Go
+		// nil dereference that the trace writer's signal handling turned
+		// into "SIGSEGV: Illegal storage access" and exit 139.
+		entrypoint := module.ExportedFunction("user_entrypoint")
+		if entrypoint == nil {
+			fmt.Fprintf(stdErr, "error: %s exports no user_entrypoint, so it is not a Stylus "+
+				"contract's module (a crate's cdylib build exports it; its export-abi "+
+				"binary does not)\n", wasmFile)
 			stylusFailed = true
-		}
+		} else {
+			res, err := entrypoint.Call(ctx, arg)
+			if err != nil {
+				fmt.Fprintf(stdErr, "error executing stylus entrypoint: %v\n", err)
+				stylusFailed = true
+			}
 
-		retval, err := stylusState.GetReturnedValue()
-		if err != nil {
-			fmt.Fprintf(stdErr, "error reading stylus user returned result: %v\n", err)
-			stylusFailed = true
-		}
+			retval, err := stylusState.GetReturnedValue()
+			if err != nil {
+				fmt.Fprintf(stdErr, "error reading stylus user returned result: %v\n", err)
+				stylusFailed = true
+			}
 
-		if len(res) != 1 || res[0] != retval {
-			fmt.Fprintf(stdErr, "error mismatched return result in trace and execution\n")
-			stylusFailed = true
+			if len(res) != 1 || res[0] != retval {
+				fmt.Fprintf(stdErr, "error mismatched return result in trace and execution\n")
+				stylusFailed = true
+			}
 		}
 
 		if stylusFailed {
 			produceTrace(outDir, wasmFile, recorder, stdErr)
 			return 1
 		}
-	} else {
-		// We're done, _start was called as part of instantiating the module.
 	}
+	// Without --stylus there is nothing left to call: instantiating the module
+	// already ran _start.
 
 	if !produceTrace(outDir, wasmFile, recorder, stdErr) {
 		return 1

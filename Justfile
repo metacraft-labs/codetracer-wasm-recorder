@@ -72,6 +72,14 @@ test-tracewriter: test-tracewriter-go
 verify-cli-convention:
     bash tests/verify-cli-convention-no-silent-skip.sh
 
+# Build every OS-package recipe under packaging/ (build-all.sh's .deb, the
+# Arch PKGBUILD, the Nix derivation), install each into an empty prefix and
+# run the installed `codetracer-wasm-recorder`. Needs go, dpkg-deb and
+# nix-build with a `<nixpkgs>`; a leg whose tool is missing fails rather than
+# skips. Pass leg names to run a subset (see the script's header).
+test-packaging *LEGS:
+    bash tests/packaging-builds-the-go-recorder-test.sh {{ LEGS }}
+
 # Lint Go code
 lint-go:
     go vet -stdmethods=false ./...

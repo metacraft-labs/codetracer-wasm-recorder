@@ -950,13 +950,14 @@ func TestModuleInstance_applyData(t *testing.T) {
 			{OffsetExpression: ConstantExpression{Opcode: OpcodeI32Const, Data: const0}, Init: []byte{0xa, 0xf}},
 			{Passive: true, Init: []byte{0x3, 0x4}},
 			{OffsetExpression: ConstantExpression{Opcode: OpcodeI32Const, Data: leb128.EncodeUint32(8)}, Init: []byte{0x1, 0x5}},
-			{Passive: true, Init: []byte{}},
+			{Passive: true}, // zero-length, with a nil Init
 		})
 		require.NoError(t, err)
 		require.Equal(t, []byte{0xa, 0xf, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x5}, m.MemoryInstance.Buffer)
 		// Instantiation drops an active segment once it is copied, so only
-		// the passive ones are left to initialise from; a zero-length passive
-		// segment is live, not dropped.
+		// the passive ones are left to initialise from. A zero-length passive
+		// segment is live, not dropped, even when its Init is nil: a nil
+		// instance is what "dropped" looks like, so it must be stored as empty.
 		// https://webassembly.github.io/spec/core/exec/modules.html#instantiation
 		require.Equal(t, [][]byte{nil, {0x3, 0x4}, nil, {}}, m.DataInstances)
 		require.NotNil(t, m.DataInstances[3])

@@ -47,6 +47,15 @@ const NullElement int32 = -1
 // tables *are* the entire state". Mid-call snapshots, which would need the
 // interpreter's stack and would make the format engine-specific, are out of
 // scope for V2 (§11).
+//
+// That list is one item short, and the two drop vectors below are the item:
+// `data.drop` and `elem.drop` (bulk memory operations) change what a later
+// `memory.init` / `table.init` does — on a dropped segment it traps — and
+// that state lives in none of memory, globals or tables. Without it, a
+// restored module has every dropped segment live again, and a replay resumed
+// from the snapshot completes a `memory.init` the original execution trapped
+// on.
+// https://webassembly.github.io/spec/core/exec/instructions.html#xref-syntax-instructions-syntax-instr-memory-mathsf-data-drop-x
 type Snapshot struct {
 	// Point is the ordinal of the quiescent point this captures.
 	Point int
@@ -60,6 +69,20 @@ type Snapshot struct {
 	Globals []GlobalValue
 	// Tables are the module's tables in index order.
 	Tables []TableValue
+	// DroppedData has one entry per data segment, in index order: true when
+	// the module instance no longer holds the segment, so `memory.init` on it
+	// traps for any non-zero length.
+	DroppedData []bool
+	// DroppedElements has one entry per element segment, in index order: true
+	// when the module instance no longer holds the segment, so `table.init`
+	// on it traps for any non-zero length.
+	//
+	// It records the engine's state, not only explicit `elem.drop`s: the
+	// WebAssembly spec drops active and declarative element segments at
+	// instantiation, and wazero holds no instance for them (nor for a passive
+	// `externref` segment), so those read as dropped from the first snapshot
+	// on. Restoring them as dropped is a no-op on a fresh instance.
+	DroppedElements []bool
 }
 
 // moduleInstance narrows an api.Module to the wazero-internal type the
@@ -129,7 +152,31 @@ func Capture(mod api.Module, point int) (*Snapshot, error) {
 		}
 		s.Tables = append(s.Tables, tv)
 	}
+
+	s.DroppedData, s.DroppedElements = captureSegmentDrops(mi)
 	return s, nil
+}
+
+// captureSegmentDrops reads which data and element segments the module has
+// dropped.
+//
+// The engine does not hide this: wazero's `data.drop` / `elem.drop` set the
+// segment's entry in `ModuleInstance.DataInstances` / `ElementInstances` to
+// nil, in the interpreter (`operationKindDataDrop` / `operationKindElemDrop`)
+// and the compiler alike, and instantiation never stores a nil for a segment
+// that can still be initialised from — a zero-length passive segment is an
+// empty, non-nil slice. So "the instance is nil" is exactly "the segment is
+// gone", and no instruction tracking is needed.
+func captureSegmentDrops(mi *wasm.ModuleInstance) (data, elems []bool) {
+	data = make([]bool, len(mi.DataInstances))
+	for i, d := range mi.DataInstances {
+		data[i] = d == nil
+	}
+	elems = make([]bool, len(mi.ElementInstances))
+	for i, e := range mi.ElementInstances {
+		elems[i] = e == nil
+	}
+	return data, elems
 }
 
 // captureTable converts a table's engine references back into function
@@ -184,7 +231,8 @@ func captureTable(mi *wasm.ModuleInstance, idx int, tbl *wasm.TableInstance) (Ta
 // resume-ready at the captured quiescent point.
 //
 // The module must be the same module the snapshot came from — the shape checks
-// below (memory size, global count and types, table count and length) exist to
+// below (memory size, global count and types, table count and length, data
+// and element segment counts) exist to
 // turn "snapshot from a different build" into an immediate, named failure
 // rather than a replay that diverges later for no visible reason.
 func (s *Snapshot) Restore(mod api.Module) error {
@@ -265,6 +313,57 @@ func (s *Snapshot) Restore(mod api.Module) error {
 				continue
 			}
 			tbl.References[j] = mi.Engine.FunctionInstanceReference(uint32(fi))
+		}
+	}
+	return s.restoreSegmentDrops(mi)
+}
+
+// restoreSegmentDrops drops, in a freshly instantiated module, every segment
+// the snapshot records as dropped.
+//
+// A drop cannot be undone, so the reverse case — a segment live in the
+// snapshot but already gone from the module — is refused rather than ignored:
+// it means the module was not freshly instantiated, or came from a different
+// build, and either way the restored module would trap where the original did
+// not. Both directions are checked before anything is dropped, so a refusal
+// leaves the segments as they were.
+func (s *Snapshot) restoreSegmentDrops(mi *wasm.ModuleInstance) error {
+	if len(s.DroppedData) != len(mi.DataInstances) {
+		return fmt.Errorf(
+			"wasmsnapshot: the snapshot has %d data segment(s) but module %q has %d; "+
+				"the snapshot was taken from a different build",
+			len(s.DroppedData), mi.Name(), len(mi.DataInstances))
+	}
+	if len(s.DroppedElements) != len(mi.ElementInstances) {
+		return fmt.Errorf(
+			"wasmsnapshot: the snapshot has %d element segment(s) but module %q has %d; "+
+				"the snapshot was taken from a different build",
+			len(s.DroppedElements), mi.Name(), len(mi.ElementInstances))
+	}
+	for i, dropped := range s.DroppedData {
+		if !dropped && mi.DataInstances[i] == nil {
+			return fmt.Errorf(
+				"wasmsnapshot: data segment %d is live in the snapshot but already "+
+					"dropped in module %q; a dropped segment cannot be restored, so the "+
+					"module must be freshly instantiated from the same build", i, mi.Name())
+		}
+	}
+	for i, dropped := range s.DroppedElements {
+		if !dropped && mi.ElementInstances[i] == nil {
+			return fmt.Errorf(
+				"wasmsnapshot: element segment %d is live in the snapshot but already "+
+					"dropped in module %q; a dropped segment cannot be restored, so the "+
+					"module must be freshly instantiated from the same build", i, mi.Name())
+		}
+	}
+	for i, dropped := range s.DroppedData {
+		if dropped {
+			mi.DataInstances[i] = nil
+		}
+	}
+	for i, dropped := range s.DroppedElements {
+		if dropped {
+			mi.ElementInstances[i] = nil
 		}
 	}
 	return nil

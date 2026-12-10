@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -514,6 +515,111 @@ func TestASegmentSliceWithAHostileCountIsRefusedBeforeAllocating(t *testing.T) {
 	// Only the error itself is allocated; nothing sized by the count.
 	if allocs > 5 {
 		t.Errorf("refusing a hostile count made %v allocations", allocs)
+	}
+}
+
+// heapBytesAllocatedBy reports how many heap bytes fn allocates. No test in
+// this package runs in parallel, so nothing else allocates enough meanwhile to
+// matter against the bounds it is used with.
+func heapBytesAllocatedBy(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// TestEveryCountIsCheckedBeforeItSizesAnAllocation: every count these streams
+// carry comes from the file, so a decoder must check it against the bytes that
+// would have to hold what it counts before it sizes anything by it, and refuse
+// a count they cannot hold with an error naming the stream.
+//
+// `decodeTables` reserved room for its tables before any such check, so a
+// `snaptab.dat` slice opening with FF FF FF FF asked for about 137 GB and the
+// process died instead of reporting a corrupt stream. The other counts are the
+// 32-bit half: 0x80000000 and 0x40000000 are the counts whose products with a
+// record size wrap a 32-bit int to a small or negative value, which on a
+// 32-bit build passed the length checks and then sized an allocation —
+// negative (a panic) or gigabytes. Run this on GOARCH=386 as well as amd64.
+func TestEveryCountIsCheckedBeforeItSizesAnAllocation(t *testing.T) {
+	// withCount returns raw with the little-endian u32 at offset `at` replaced.
+	withCount := func(raw []byte, at int, count uint32) []byte {
+		out := append([]byte(nil), raw...)
+		binary.LittleEndian.PutUint32(out[at:], count)
+		return out
+	}
+	oneTable := encodeTables([]TableValue{{RefType: wasm.RefTypeFuncref}})
+	oneHashRegion := encodeRegions([]Region{{Size: PageSize, Kind: KindHashRef}})
+	oneRunRegion := encodeRegions([]Region{{Size: PageSize, Kind: KindRunHashRef}})
+	decoders := []struct {
+		count  string
+		raw    func(uint32) []byte
+		decode func([]byte) error
+	}{
+		{
+			NamespaceTables + " table count",
+			func(c uint32) []byte { return withCount(oneTable, 0, c) },
+			func(b []byte) error { _, err := decodeTables(b); return err },
+		},
+		{
+			NamespaceTables + " element count",
+			func(c uint32) []byte { return withCount(oneTable, 8, c) },
+			func(b []byte) error { _, err := decodeTables(b); return err },
+		},
+		{
+			NamespaceGlobals + " global count",
+			func(c uint32) []byte { return withCount(make([]byte, 4), 0, c) },
+			func(b []byte) error { _, err := decodeGlobals(b); return err },
+		},
+		{
+			NamespaceIndex + " record count",
+			func(c uint32) []byte { return withCount(encodeIndex(nil), 12, c) },
+			func(b []byte) error { _, err := decodeIndex(b); return err },
+		},
+		{
+			NamespaceLayout + " region count",
+			func(c uint32) []byte { return withCount(oneHashRegion, 0, c) },
+			func(b []byte) error { _, err := decodeRegions(b); return err },
+		},
+		{
+			NamespaceLayout + " page hash count",
+			func(c uint32) []byte { return withCount(oneHashRegion, len(oneHashRegion)-4, c) },
+			func(b []byte) error { _, err := decodeRegions(b); return err },
+		},
+		{
+			NamespaceLayout + " run count",
+			func(c uint32) []byte { return withCount(oneRunRegion, len(oneRunRegion)-4, c) },
+			func(b []byte) error { _, err := decodeRegions(b); return err },
+		},
+		{
+			NamespaceSegments + " passive data count",
+			func(c uint32) []byte { return withCount(encodeSegments(nil, nil), 0, c) },
+			func(b []byte) error { _, _, err := decodeSegments(b); return err },
+		},
+		{
+			NamespaceSegments + " passive element count",
+			func(c uint32) []byte { return withCount(encodeSegments(nil, nil), 4, c) },
+			func(b []byte) error { _, _, err := decodeSegments(b); return err },
+		},
+	}
+	for _, d := range decoders {
+		for _, count := range []uint32{0xffffffff, 0x80000000, 0x40000000} {
+			t.Run(fmt.Sprintf("%s %#x", d.count, count), func(t *testing.T) {
+				raw := d.raw(count)
+				var err error
+				allocated := heapBytesAllocatedBy(func() { err = d.decode(raw) })
+				stream := strings.Fields(d.count)[0]
+				if err == nil || !strings.Contains(err.Error(), stream) ||
+					!strings.Contains(err.Error(), fmt.Sprint(count)) {
+					t.Fatalf("a %d-byte slice declaring %d was not refused by name: %v",
+						len(raw), count, err)
+				}
+				// The error and its message, and nothing sized by the count.
+				if allocated > 64<<10 {
+					t.Errorf("refusing the count allocated %d bytes", allocated)
+				}
+			})
+		}
 	}
 }
 

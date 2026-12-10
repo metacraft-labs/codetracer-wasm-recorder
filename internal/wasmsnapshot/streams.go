@@ -3,6 +3,7 @@ package wasmsnapshot
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/internal/wasm"
@@ -224,8 +225,12 @@ func decodeIndex(raw []byte) ([]IndexRecord, error) {
 			"wasmsnapshot: %s declares CAS format %q; this build implements %q",
 			NamespaceIndex, got, CASFormat)
 	}
-	n := int(binary.LittleEndian.Uint32(raw[12:]))
-	if indexHeaderSize+n*indexRecordSize != len(raw) {
+	// The count comes from the file, so it is checked against the length
+	// before it sizes anything, and in uint64: in a 32-bit int, a count such as
+	// 0x80000000 is negative and its product with the record size wraps to a
+	// value that can match the length, which then sizes a negative allocation.
+	n := uint64(binary.LittleEndian.Uint32(raw[12:]))
+	if indexHeaderSize+n*indexRecordSize != uint64(len(raw)) {
 		return nil, fmt.Errorf(
 			"wasmsnapshot: %s declares %d record(s) but is %d bytes",
 			NamespaceIndex, n, len(raw))
@@ -434,7 +439,12 @@ func decodeRegions(raw []byte) ([]Region, error) {
 // `snapglob.dat` and `snaptab.dat`
 // ---------------------------------------------------------------------------
 
-const globalRecordSize = 20
+const (
+	globalRecordSize = 20
+	// tableHeaderSize opens each table in a `snaptab.dat` slice: its
+	// reference type, three reserved bytes and its element count (u32).
+	tableHeaderSize = 8
+)
 
 func encodeGlobals(gs []GlobalValue) []byte {
 	out := make([]byte, 4+len(gs)*globalRecordSize)
@@ -458,8 +468,9 @@ func decodeGlobals(raw []byte) ([]GlobalValue, error) {
 	if len(raw) < 4 {
 		return nil, fmt.Errorf("wasmsnapshot: %s slice is %d bytes", NamespaceGlobals, len(raw))
 	}
-	n := int(binary.LittleEndian.Uint32(raw))
-	if 4+n*globalRecordSize != len(raw) {
+	// In uint64, for the same reason as in decodeIndex.
+	n := uint64(binary.LittleEndian.Uint32(raw))
+	if 4+n*globalRecordSize != uint64(len(raw)) {
 		return nil, fmt.Errorf(
 			"wasmsnapshot: %s slice declares %d global(s) but is %d bytes",
 			NamespaceGlobals, n, len(raw))
@@ -500,23 +511,33 @@ func decodeTables(raw []byte) ([]TableValue, error) {
 	if len(raw) < 4 {
 		return nil, fmt.Errorf("wasmsnapshot: %s slice is %d bytes", NamespaceTables, len(raw))
 	}
-	n := int(binary.LittleEndian.Uint32(raw))
+	// Both counts come from the file, so each is checked against the bytes
+	// left before it sizes anything, in uint64 for the reason given in
+	// decodeIndex. A table takes at least its header, so the table count is
+	// bounded by the slice before the table vector is reserved: reserving
+	// first let a slice opening with FF FF FF FF ask for about 137 GB.
+	n := uint64(binary.LittleEndian.Uint32(raw))
+	if n*tableHeaderSize > uint64(len(raw)-4) {
+		return nil, fmt.Errorf(
+			"wasmsnapshot: %s slice declares %d table(s), more than its %d bytes can hold",
+			NamespaceTables, n, len(raw))
+	}
 	at := 4
 	out := make([]TableValue, 0, n)
-	for i := 0; i < n; i++ {
-		if at+8 > len(raw) {
+	for i := uint64(0); i < n; i++ {
+		if at+tableHeaderSize > len(raw) {
 			return nil, fmt.Errorf("wasmsnapshot: %s slice is truncated at table %d", NamespaceTables, i)
 		}
 		t := TableValue{RefType: raw[at]}
-		count := int(binary.LittleEndian.Uint32(raw[at+4:]))
-		at += 8
-		if count < 0 || at+count*4 > len(raw) {
+		count := uint64(binary.LittleEndian.Uint32(raw[at+4:]))
+		at += tableHeaderSize
+		if count*4 > uint64(len(raw)-at) {
 			return nil, fmt.Errorf(
 				"wasmsnapshot: %s table %d declares %d element(s) but the slice is %d bytes",
 				NamespaceTables, i, count, len(raw))
 		}
 		t.Elements = make([]int32, count)
-		for j := 0; j < count; j++ {
+		for j := range t.Elements {
 			t.Elements[j] = int32(binary.LittleEndian.Uint32(raw[at:]))
 			at += 4
 		}
@@ -582,6 +603,15 @@ func decodeSegments(raw []byte) (droppedData, droppedElems []bool, err error) {
 				"segment(s), which take %d bytes, but is %d bytes",
 			NamespaceSegments, nd, ne, want, len(raw))
 	}
+	if nd+ne > math.MaxInt {
+		// Unreachable on a 64-bit build, where two u32 counts always fit an
+		// int. On a 32-bit one the length check above admits up to eight bits
+		// per byte of the slice, more than an int can count once the slice
+		// passes 256 MB, and the conversion below would wrap.
+		return nil, nil, fmt.Errorf(
+			"wasmsnapshot: %s slice declares %d segment(s), more than this build can index",
+			NamespaceSegments, nd+ne)
+	}
 	bits, err := readBitmap(raw[segmentHeaderSize:], int(nd+ne))
 	if err != nil {
 		return nil, nil, err
@@ -589,8 +619,9 @@ func decodeSegments(raw []byte) (droppedData, droppedElems []bool, err error) {
 	return bits[:nd:nd], bits[nd:], nil
 }
 
-// bitmapBytes is the size of a bitmap of n bits.
-func bitmapBytes(n int) int { return (n + 7) / 8 }
+// bitmapBytes is the size of a bitmap of n bits. It is written so that it
+// cannot overflow for any n, unlike (n + 7) / 8 near math.MaxInt.
+func bitmapBytes(n int) int { return n/8 + (n%8+7)/8 }
 
 // appendBitmap appends bits as a least-significant-bit-first bitmap.
 func appendBitmap(out []byte, bits []bool) []byte {

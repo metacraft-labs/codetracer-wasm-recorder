@@ -979,6 +979,31 @@ func globalsContain(globals []*GlobalInstance, want *GlobalInstance) bool {
 	return false
 }
 
+// TestModuleInstance_buildElementInstances: every passive element segment gets
+// an element instance, whatever its reference type, and no other segment does:
+// the WebAssembly spec drops active and declarative segments at instantiation.
+// https://webassembly.github.io/spec/core/exec/modules.html#alloc-module
+// https://webassembly.github.io/spec/core/exec/modules.html#instantiation
+func TestModuleInstance_buildElementInstances(t *testing.T) {
+	e := &mockEngine{}
+	me, err := e.NewModuleEngine(nil, nil)
+	require.NoError(t, err)
+	me.(*mockModuleEngine).functionRefs = map[Index]Reference{0: 0xa, 1: 0xaa}
+	m := &ModuleInstance{Engine: me, Globals: []*GlobalInstance{{}, {Val: 0xabcde}}}
+
+	m.buildElementInstances([]ElementSegment{
+		{Mode: ElementModeActive, Type: RefTypeFuncref, Init: []Index{0}},
+		{Mode: ElementModePassive, Type: RefTypeFuncref, Init: []Index{1, ElementInitNullReference, WrapGlobalIndexAsElementInit(1)}},
+		{Mode: ElementModeDeclarative, Type: RefTypeFuncref, Init: []Index{0}},
+		{Mode: ElementModePassive, Type: RefTypeExternref, Init: []Index{ElementInitNullReference, WrapGlobalIndexAsElementInit(1)}},
+		{Mode: ElementModeActive, Type: RefTypeExternref, Init: []Index{ElementInitNullReference}},
+		{Mode: ElementModePassive, Type: RefTypeExternref},
+	})
+	require.Equal(t, []ElementInstance{nil, {0xaa, 0, 0xabcde}, nil, {0, 0xabcde}, nil, {}}, m.ElementInstances)
+	// A zero-length passive segment is live, not dropped.
+	require.NotNil(t, m.ElementInstances[5])
+}
+
 func TestModuleInstance_applyElements(t *testing.T) {
 	leb128_100 := leb128.EncodeInt32(100)
 

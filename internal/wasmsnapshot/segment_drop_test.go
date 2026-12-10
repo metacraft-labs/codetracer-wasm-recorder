@@ -246,6 +246,33 @@ func activeSegmentModule() []byte {
 	return mod
 }
 
+// externrefSegmentModule encodes a module with one passive element segment
+// of type `externref`:
+//
+//	(module
+//	  (table $t 1 externref)
+//	  (elem $e externref (ref.null extern))   ;; passive
+//	  (func (export "drop_ext0") (elem.drop $e))
+//	  (func (export "init_ext0") (table.init $t $e (i32.const 0) (i32.const 0) (i32.const 1))))
+func externrefSegmentModule() []byte {
+	mod := []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
+	mod = append(mod, wasmSection(1, wasmVec([]byte{0x60, 0x00, 0x00})...)...)   // () -> ()
+	mod = append(mod, wasmSection(3, wasmVec([]byte{0x00}, []byte{0x00})...)...) // two of them
+	mod = append(mod, wasmSection(4, wasmVec([]byte{0x6f, 0x00, 0x01})...)...)   // externref, min 1
+	mod = append(mod, wasmSection(7, wasmVec(
+		append(wasmName("drop_ext0"), 0x00, 0x00),
+		append(wasmName("init_ext0"), 0x00, 0x01),
+	)...)...)
+	// Flags 5: passive, an explicit reference type, and expressions —
+	// here a single `ref.null extern`.
+	mod = append(mod, wasmSection(9, wasmVec([]byte{0x05, 0x6f, 0x01, 0xd0, 0x6f, 0x0b})...)...)
+	mod = append(mod, wasmSection(10, wasmVec(
+		wasmBody(0xfc, 0x0d, 0x00), // elem.drop 0
+		wasmBody(0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xfc, 0x0c, 0x00, 0x00), // table.init elem 0 table 0
+	)...)...)
+	return mod
+}
+
 func instantiateSegmentDropModule(t *testing.T, ctx context.Context, rt wazero.Runtime, name string) api.Module {
 	t.Helper()
 	return instantiateSegmentDropVariant(t, ctx, rt, name, false)
@@ -504,6 +531,45 @@ func TestActiveSegmentsAreDroppedAtInstantiation(t *testing.T) {
 			requireAppliedThenDropped(t, fresh)
 		})
 	}
+}
+
+// TestAPassiveExternrefSegmentIsLiveUntilDropped: the WebAssembly spec gives
+// every passive element segment an element instance, whatever its reference
+// type, so `table.init` copies from a passive `externref` segment until
+// `elem.drop` drops it. Its drop bit must say what happened to it — clear in a
+// snapshot taken before the module dropped it, set in one taken after — and
+// each snapshot must restore into a fresh instance as the module was at its
+// point. A runtime that never held such a segment traps on the first
+// `table.init`, and its snapshots report the segment dropped although nothing
+// dropped it.
+// https://webassembly.github.io/spec/core/exec/modules.html#alloc-module
+func TestAPassiveExternrefSegmentIsLiveUntilDropped(t *testing.T) {
+	ctx := context.Background()
+	rt := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigInterpreter())
+	defer func() { _ = rt.Close(ctx) }()
+
+	live := instantiateBinary(t, ctx, rt, "live", externrefSegmentModule())
+	before, err := wasmsnapshot.Capture(live, 0)
+	require.NoError(t, err)
+	require.Equal(t, []bool{false}, before.DroppedElements,
+		"a passive externref segment nothing dropped was recorded as dropped")
+
+	callVoid(t, ctx, live, "init_ext0")
+	callVoid(t, ctx, live, "drop_ext0")
+	require.True(t, errors.Is(callTrap(t, ctx, live, "init_ext0"), wasmruntime.ErrRuntimeInvalidTableAccess))
+	after, err := wasmsnapshot.Capture(live, 1)
+	require.NoError(t, err)
+	require.Equal(t, []bool{true}, after.DroppedElements)
+
+	fromBefore := instantiateBinary(t, ctx, rt, "from-before", externrefSegmentModule())
+	require.NoError(t, roundTripSnapshot(t, before).Restore(fromBefore))
+	callVoid(t, ctx, fromBefore, "init_ext0")
+
+	fromAfter := instantiateBinary(t, ctx, rt, "from-after", externrefSegmentModule())
+	require.NoError(t, roundTripSnapshot(t, after).Restore(fromAfter))
+	trap := callTrap(t, ctx, fromAfter, "init_ext0")
+	require.True(t, errors.Is(trap, wasmruntime.ErrRuntimeInvalidTableAccess),
+		"the restored externref segment trapped differently: %v", trap)
 }
 
 // TestARefusedRestoreWritesNothing: Restore checks the segments before it

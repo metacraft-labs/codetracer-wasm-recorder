@@ -100,7 +100,11 @@ type (
 		DataInstances []DataInstance
 
 		// ElementInstances holds the element instance, and each holds the references to either functions
-		// or external objects (unimplemented).
+		// or external objects, one entry per element segment.
+		//
+		// An entry is nil once its segment is dropped: an active or declarative segment from
+		// instantiation on (see buildElementInstances), a passive one after `elem.drop`. A live
+		// zero-length segment is empty, not nil.
 		ElementInstances []ElementInstance
 
 		// Sys is exposed for use in special imports such as WASI, assemblyscript.
@@ -208,24 +212,32 @@ func (m *ModuleInstance) GetFunctionTypeID(t *FunctionType) FunctionTypeID {
 	return id
 }
 
+// buildElementInstances creates the element instance of every passive element segment, whatever its
+// reference type: `table.init` copies from a passive `externref` segment exactly as from a `funcref`
+// one, until `elem.drop` drops it.
+//
+// Active and declarative segments get no instance. Instantiation drops them (an active one once
+// applyElements has written it into its table), so `table.init` on one traps for any non-zero length,
+// exactly as on a segment the module dropped itself.
+// See https://webassembly.github.io/spec/core/exec/modules.html#instantiation
 func (m *ModuleInstance) buildElementInstances(elements []ElementSegment) {
 	m.ElementInstances = make([][]Reference, len(elements))
 	for i, elm := range elements {
-		if elm.Type == RefTypeFuncref && elm.Mode == ElementModePassive {
-			// Only passive elements can be access as element instances.
-			// See https://www.w3.org/TR/2022/WD-wasm-core-2-20220419/syntax/modules.html#element-segments
-			inits := elm.Init
-			inst := make([]Reference, len(inits))
-			m.ElementInstances[i] = inst
-			for j, idx := range inits {
-				if index, ok := unwrapElementInitGlobalReference(idx); ok {
-					global := m.Globals[index]
-					inst[j] = Reference(global.Val)
-				} else {
-					if idx != ElementInitNullReference {
-						inst[j] = m.Engine.FunctionInstanceReference(idx)
-					}
-				}
+		if elm.Mode != ElementModePassive {
+			continue
+		}
+		inits := elm.Init
+		// Never nil, even when empty: a nil entry means "dropped" (see ElementInstances).
+		inst := make([]Reference, len(inits))
+		m.ElementInstances[i] = inst
+		for j, idx := range inits {
+			if index, ok := unwrapElementInitGlobalReference(idx); ok {
+				global := m.Globals[index]
+				inst[j] = Reference(global.Val)
+			} else if idx != ElementInitNullReference {
+				// A function index: the decoder refuses `ref.func` in any segment but a funcref one,
+				// so an externref segment holds only nulls and global references.
+				inst[j] = m.Engine.FunctionInstanceReference(idx)
 			}
 		}
 	}

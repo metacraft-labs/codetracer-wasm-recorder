@@ -78,11 +78,12 @@ type Snapshot struct {
 	// segment, so `table.init` on it traps for any non-zero length.
 	//
 	// Active and declarative segments are not listed, for either kind: the
-	// WebAssembly spec drops them at instantiation, so their state is the same
-	// in every instance of the module and a snapshot has nothing to say about
-	// it. A passive `externref` element segment reads as dropped from the
-	// first snapshot on, because wazero holds no instance for one; restoring
-	// it as dropped is a no-op on a fresh instance.
+	// WebAssembly spec drops them at instantiation, and so does the runtime
+	// (`wasm.ModuleInstance.applyData` / `buildElementInstances`), so their
+	// state is the same in every instance of the module and a snapshot has
+	// nothing to say about it. A passive segment is listed whatever its
+	// reference type: an `externref` one is held like a `funcref` one until
+	// the module drops it.
 	DroppedElements []bool
 }
 

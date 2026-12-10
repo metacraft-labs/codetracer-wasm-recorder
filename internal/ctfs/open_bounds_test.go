@@ -99,3 +99,34 @@ func TestBase40RefusesThePaddingCharacter(t *testing.T) {
 		}
 	}
 }
+
+// TestAnEntryNameWithEmbeddedPaddingIsRefused: base40 decoding stops at the
+// first padding digit, so a `FileEntry.Name` with a zero digit followed by
+// non-zero ones decodes to a shorter name than it encodes. Such an entry has
+// no name a reader could look it up by without colliding with another
+// spelling, and `Open` refuses it rather than serving it as the prefix.
+func TestAnEntryNameWithEmbeddedPaddingIsRefused(t *testing.T) {
+	raw := buildV5Container(t, v5Member{"small.dat", []byte("abc")})
+	a, err := EncodeName("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := EncodeName("b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "a", then a padding digit, then "b": digits a, 0, b in base 40.
+	embedded := a + b*40*40
+	if DecodeName(embedded) != "a" {
+		t.Fatalf("fixture: %#x decodes as %q, want the truncated %q", embedded, DecodeName(embedded), "a")
+	}
+	binary.LittleEndian.PutUint64(raw[headerSize+16:], embedded)
+
+	_, err = Open(writeContainer(t, raw))
+	if err == nil {
+		t.Fatal("an entry whose name decodes to a prefix of its encoding was accepted")
+	}
+	if !strings.Contains(err.Error(), "not a valid base40 encoding") {
+		t.Errorf("refused for the wrong reason: %v", err)
+	}
+}

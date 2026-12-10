@@ -89,8 +89,12 @@ type (
 		// This is necessary to achieve fast runtime type checking for indirect function calls at runtime.
 		TypeIDs []FunctionTypeID
 
-		// DataInstances holds data segments bytes of the module.
+		// DataInstances holds data segments bytes of the module, one entry per data segment.
 		// This is only used by bulk memory operations.
+		//
+		// An entry is nil once its segment is dropped: an active segment from instantiation on
+		// (see applyData), a passive one after `data.drop`. A live zero-length segment is empty,
+		// not nil.
 		//
 		// https://www.w3.org/TR/2022/WD-wasm-core-2-20220419/exec/runtime.html#data-instances
 		DataInstances []DataInstance
@@ -302,18 +306,32 @@ func (m *ModuleInstance) validateData(data []DataSegment) (err error) {
 // applyData uses the given data segments and mutate the memory according to the initial contents on it
 // and populate the `DataInstances`. This is called after all the validation phase passes and out of
 // bounds memory access error here is not a validation error, but rather a runtime error.
+//
+// Only passive segments are left in `DataInstances`. Instantiation applies an active segment as
+// `memory.init` followed by `data.drop`, so once its bytes are in memory the segment is gone, and a
+// later `memory.init` on it traps for any non-zero length, exactly as on a segment the module
+// dropped itself. Keeping it would let such a `memory.init` succeed where a conforming engine traps,
+// and would make the segment's state depend on whether the module ran `data.drop` on it.
+// See https://webassembly.github.io/spec/core/exec/modules.html#instantiation
 func (m *ModuleInstance) applyData(data []DataSegment) error {
 	m.DataInstances = make([][]byte, len(data))
 	for i := range data {
 		d := &data[i]
-		m.DataInstances[i] = d.Init
-		if !d.IsPassive() {
-			offset := executeConstExpressionI32(m.Globals, &d.OffsetExpression)
-			if offset < 0 || int(offset)+len(d.Init) > len(m.MemoryInstance.Buffer) {
-				return fmt.Errorf("%s[%d]: out of bounds memory access", SectionIDName(SectionIDData), i)
+		if d.IsPassive() {
+			m.DataInstances[i] = d.Init
+			if m.DataInstances[i] == nil {
+				// A nil entry means "dropped" (see DataInstances), so a zero-length segment
+				// is held as an empty one rather than as nil.
+				m.DataInstances[i] = []byte{}
 			}
-			copy(m.MemoryInstance.Buffer[offset:], d.Init)
+			continue
 		}
+		offset := executeConstExpressionI32(m.Globals, &d.OffsetExpression)
+		if offset < 0 || int(offset)+len(d.Init) > len(m.MemoryInstance.Buffer) {
+			return fmt.Errorf("%s[%d]: out of bounds memory access", SectionIDName(SectionIDData), i)
+		}
+		copy(m.MemoryInstance.Buffer[offset:], d.Init)
+		// m.DataInstances[i] stays nil: the segment is dropped.
 	}
 	return nil
 }

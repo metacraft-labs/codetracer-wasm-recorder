@@ -75,6 +75,8 @@ var tests = map[string]testCase{
 	"close table importing module": {f: testCloseTableImportingModule},
 	"close table exporting module": {f: testCloseTableExportingModule},
 	"huge binary":                  {f: testHugeBinary},
+
+	"active data segment is dropped at instantiation": {f: testActiveDataSegmentIsDroppedAtInstantiation},
 }
 
 func TestEngineCompiler(t *testing.T) {
@@ -876,6 +878,73 @@ func testMemOps(t *testing.T, r wazero.Runtime) {
 	// Now the store instruction at the memory capcity bound should succeed.
 	_, err = storeFn.Call(testCtx, wasm.MemoryPagesToBytesNum(memoryCapacityPages)-8) // i64.store needs 8 bytes from offset.
 	require.NoError(t, err)
+}
+
+// testActiveDataSegmentIsDroppedAtInstantiation: the WebAssembly spec drops an
+// active data segment once instantiation has copied it into memory, so from
+// the first call on `memory.init` on it traps for any non-zero length, while a
+// passive segment stays live until `data.drop`.
+// https://webassembly.github.io/spec/core/exec/modules.html#instantiation
+func testActiveDataSegmentIsDroppedAtInstantiation(t *testing.T, r wazero.Runtime) {
+	dataCount := uint32(2)
+	// memoryInit copies the function's i32 parameter's worth of bytes from the
+	// start of the given segment to address 0.
+	memoryInit := func(segment byte) []byte {
+		return []byte{
+			wasm.OpcodeI32Const, 0, // destination
+			wasm.OpcodeI32Const, 0, // offset in the segment
+			wasm.OpcodeLocalGet, 0, // length
+			wasm.OpcodeMiscPrefix, wasm.OpcodeMiscMemoryInit, segment, 0, // memory 0
+			wasm.OpcodeEnd,
+		}
+	}
+	bin := binaryencoding.EncodeModule(&wasm.Module{
+		TypeSection: []wasm.FunctionType{
+			{Params: []wasm.ValueType{i32}},
+			{Results: []wasm.ValueType{i32}},
+		},
+		FunctionSection: []wasm.Index{0, 0, 1},
+		MemorySection:   &wasm.Memory{Min: 1, Cap: 1, Max: 1, IsMaxEncoded: true},
+		CodeSection: []wasm.Code{
+			{Body: memoryInit(0)},
+			{Body: memoryInit(1)},
+			{Body: []byte{ // i32.load (i32.const 100)
+				wasm.OpcodeI32Const, 0xe4, 0x00, wasm.OpcodeI32Load, 0x2, 0x0, wasm.OpcodeEnd,
+			}},
+		},
+		DataSection: []wasm.DataSegment{
+			{ // active, at address 100
+				OffsetExpression: wasm.ConstantExpression{Opcode: wasm.OpcodeI32Const, Data: leb128.EncodeInt32(100)},
+				Init:             []byte{42, 0, 0, 0},
+			},
+			{Passive: true, Init: []byte{7, 0, 0, 0}},
+		},
+		DataCountSection: &dataCount,
+		ExportSection: []wasm.Export{
+			{Name: "init_active", Type: wasm.ExternTypeFunc, Index: 0},
+			{Name: "init_passive", Type: wasm.ExternTypeFunc, Index: 1},
+			{Name: "load100", Type: wasm.ExternTypeFunc, Index: 2},
+		},
+	})
+	mod, err := r.Instantiate(testCtx, bin)
+	require.NoError(t, err)
+
+	// Instantiation copied the active segment into memory ...
+	res, err := mod.ExportedFunction("load100").Call(testCtx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(42), res[0])
+	// ... and dropped it: a zero-length copy is still in bounds, any other
+	// length is not.
+	_, err = mod.ExportedFunction("init_active").Call(testCtx, 0)
+	require.NoError(t, err)
+	_, err = mod.ExportedFunction("init_active").Call(testCtx, 4)
+	require.ErrorIs(t, err, wasmruntime.ErrRuntimeOutOfBoundsMemoryAccess)
+	// The passive segment is live.
+	_, err = mod.ExportedFunction("init_passive").Call(testCtx, 4)
+	require.NoError(t, err)
+	v, ok := mod.Memory().ReadUint32Le(0)
+	require.True(t, ok)
+	require.Equal(t, uint32(7), v)
 }
 
 func testMultipleInstantiation(t *testing.T, r wazero.Runtime) {

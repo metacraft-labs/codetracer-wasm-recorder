@@ -169,6 +169,83 @@ func segmentDropModule(activeFirst bool) []byte {
 	return mod
 }
 
+// activeSegmentModule encodes a module whose only data segment and only
+// element segment are **active**, and whose exports use them as the passive
+// ones are used in segmentDropModule:
+//
+//	(module
+//	  (type $v (func))
+//	  (type $i (func (result i32)))
+//	  (table 2 funcref)
+//	  (memory 1)
+//	  (elem $e0 (i32.const 1) func $target)        ;; active: table slot 1
+//	  (data $d0 (i32.const 100) "\2a\00\00\00")    ;; active: bytes 100..103
+//	  (func (export "drop_data0") (data.drop $d0))
+//	  (func (export "read_data0") (result i32)
+//	    (memory.init $d0 (i32.const 0) (i32.const 0) (i32.const 4))
+//	    (i32.load (i32.const 0)))
+//	  (func (export "drop_elem0") (elem.drop $e0))
+//	  (func (export "init_elem0") (table.init $e0 (i32.const 0) (i32.const 0) (i32.const 1)))
+//	  (func $target (result i32) (i32.const 42))
+//	  (func (export "call_slot1") (result i32) (call_indirect (type $i) (i32.const 1)))
+//	  (func (export "load100") (result i32) (i32.load (i32.const 100))))
+//
+// `load100` and `call_slot1` read what instantiation wrote from the two
+// segments, so a test can tell "the segment was applied, then dropped" from
+// "the segment was never applied".
+func activeSegmentModule() []byte {
+	const (
+		typeVoid = 0
+		typeI32  = 1
+	)
+	exports := []struct {
+		name string
+		fn   byte
+	}{
+		{"drop_data0", 0},
+		{"read_data0", 1},
+		{"drop_elem0", 2},
+		{"init_elem0", 3},
+		{"call_slot1", 5},
+		{"load100", 6},
+	}
+	var exportItems [][]byte
+	for _, e := range exports {
+		exportItems = append(exportItems, append(wasmName(e.name), 0x00, e.fn))
+	}
+
+	mod := []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
+	mod = append(mod, wasmSection(1, wasmVec(
+		[]byte{0x60, 0x00, 0x00},       // () -> ()
+		[]byte{0x60, 0x00, 0x01, 0x7f}, // () -> i32
+	)...)...)
+	mod = append(mod, wasmSection(3, wasmVec(
+		[]byte{typeVoid}, []byte{typeI32}, []byte{typeVoid}, []byte{typeVoid},
+		[]byte{typeI32}, []byte{typeI32}, []byte{typeI32},
+	)...)...)
+	mod = append(mod, wasmSection(4, wasmVec([]byte{0x70, 0x00, 0x02})...)...) // funcref, min 2
+	mod = append(mod, wasmSection(5, wasmVec([]byte{0x00, 0x01})...)...)       // min 1 page
+	mod = append(mod, wasmSection(7, wasmVec(exportItems...)...)...)
+	// One active element segment (flags 0): table 0 at i32.const 1, [func 4].
+	mod = append(mod, wasmSection(9, wasmVec([]byte{0x00, 0x41, 0x01, 0x0b, 0x01, 0x04})...)...)
+	mod = append(mod, wasmSection(12, 1)...) // data count
+	mod = append(mod, wasmSection(10, wasmVec(
+		wasmBody(0xfc, 0x09, 0x00), // data.drop 0
+		wasmBody(0x41, 0x00, 0x41, 0x00, 0x41, 0x04, 0xfc, 0x08, 0x00, 0x00, // memory.init 0 mem 0
+			0x41, 0x00, 0x28, 0x02, 0x00), // i32.load offset 0
+		wasmBody(0xfc, 0x0d, 0x00), // elem.drop 0
+		wasmBody(0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xfc, 0x0c, 0x00, 0x00), // table.init elem 0 table 0
+		wasmBody(0x41, 0x2a),                         // i32.const 42
+		wasmBody(0x41, 0x01, 0x11, typeI32, 0x00),    // call_indirect type 1 table 0, slot 1
+		wasmBody(0x41, 0xe4, 0x00, 0x28, 0x02, 0x00), // i32.load (i32.const 100)
+	)...)...)
+	// One active data segment (flags 0): at i32.const 100, four bytes.
+	mod = append(mod, wasmSection(11, wasmVec(
+		[]byte{0x00, 0x41, 0xe4, 0x00, 0x0b, 0x04, 0x2a, 0x00, 0x00, 0x00},
+	)...)...)
+	return mod
+}
+
 func instantiateSegmentDropModule(t *testing.T, ctx context.Context, rt wazero.Runtime, name string) api.Module {
 	t.Helper()
 	return instantiateSegmentDropVariant(t, ctx, rt, name, false)
@@ -176,7 +253,12 @@ func instantiateSegmentDropModule(t *testing.T, ctx context.Context, rt wazero.R
 
 func instantiateSegmentDropVariant(t *testing.T, ctx context.Context, rt wazero.Runtime, name string, activeFirst bool) api.Module {
 	t.Helper()
-	mod, err := rt.InstantiateWithConfig(ctx, segmentDropModule(activeFirst),
+	return instantiateBinary(t, ctx, rt, name, segmentDropModule(activeFirst))
+}
+
+func instantiateBinary(t *testing.T, ctx context.Context, rt wazero.Runtime, name string, bin []byte) api.Module {
+	t.Helper()
+	mod, err := rt.InstantiateWithConfig(ctx, bin,
 		wazero.NewModuleConfig().WithName(name).WithStartFunctions())
 	require.NoError(t, err)
 	return mod
@@ -354,6 +436,74 @@ func TestDropBitsCountOnlyPassiveSegments(t *testing.T) {
 		"the restored passive element segment trapped differently: %v", elemTrap)
 	require.Equal(t, uint64(7), callOne(t, ctx, fresh, "read_data1"))
 	require.Equal(t, uint64(42), callOne(t, ctx, fresh, "call_slot0"))
+}
+
+// TestActiveSegmentsAreDroppedAtInstantiation: the WebAssembly spec drops an
+// active segment as soon as instantiation has copied it — for an active data
+// segment instantiation runs `memory.init` and then `data.drop`, and
+// `table.init` then `elem.drop` for an active element segment — so from the
+// first exported call on, `memory.init` / `table.init` on one traps for any
+// non-zero length.
+// https://webassembly.github.io/spec/core/exec/modules.html#instantiation
+//
+// The snapshot records drop bits for passive segments only, and that is
+// enough only because of this rule: every instance of a module agrees that
+// its active segments are gone. The restore half below is the scenario that
+// breaks when a runtime keeps an active data segment live instead: the module
+// drops the segment itself (`drop_data0`), a snapshot is taken at the
+// quiescent point after that, and the next call (`read_data0`) traps in the
+// linear execution. A fresh instance that still held the segment would copy
+// its bytes and return from that call, so a replay resumed from the snapshot
+// would diverge from the linear replay it stands in for.
+func TestActiveSegmentsAreDroppedAtInstantiation(t *testing.T) {
+	ctx := context.Background()
+	rt := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigInterpreter())
+	defer func() { _ = rt.Close(ctx) }()
+
+	// Instantiation wrote both segments' contents, and neither segment can be
+	// initialised from again.
+	requireAppliedThenDropped := func(t *testing.T, mod api.Module) {
+		t.Helper()
+		require.Equal(t, uint64(42), callOne(t, ctx, mod, "load100"),
+			"the active data segment was not copied into memory")
+		require.Equal(t, uint64(42), callOne(t, ctx, mod, "call_slot1"),
+			"the active element segment was not copied into the table")
+		dataTrap := callTrap(t, ctx, mod, "read_data0")
+		require.True(t, errors.Is(dataTrap, wasmruntime.ErrRuntimeOutOfBoundsMemoryAccess),
+			"memory.init on the active data segment trapped differently: %v", dataTrap)
+		elemTrap := callTrap(t, ctx, mod, "init_elem0")
+		require.True(t, errors.Is(elemTrap, wasmruntime.ErrRuntimeInvalidTableAccess),
+			"table.init on the active element segment trapped differently: %v", elemTrap)
+	}
+
+	t.Run("natively", func(t *testing.T) {
+		requireAppliedThenDropped(t, instantiateBinary(t, ctx, rt, "native", activeSegmentModule()))
+	})
+
+	linear := instantiateBinary(t, ctx, rt, "linear", activeSegmentModule())
+	callVoid(t, ctx, linear, "drop_data0")
+	callVoid(t, ctx, linear, "drop_elem0")
+	snap, err := wasmsnapshot.Capture(linear, 1)
+	require.NoError(t, err)
+	// The module has no passive segment, so the snapshot has no drop bit.
+	require.Equal(t, 0, len(snap.DroppedData))
+	require.Equal(t, 0, len(snap.DroppedElements))
+	// The linear execution, from that quiescent point on.
+	requireAppliedThenDropped(t, linear)
+
+	for _, tc := range []struct {
+		name string
+		snap func() *wasmsnapshot.Snapshot
+	}{
+		{"after a restore in memory", func() *wasmsnapshot.Snapshot { return snap }},
+		{"after a restore through a container", func() *wasmsnapshot.Snapshot { return roundTripSnapshot(t, snap) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh := instantiateBinary(t, ctx, rt, "fresh-"+filepath.Base(t.Name()), activeSegmentModule())
+			require.NoError(t, tc.snap().Restore(fresh))
+			requireAppliedThenDropped(t, fresh)
+		})
+	}
 }
 
 // TestARefusedRestoreWritesNothing: Restore checks the segments before it

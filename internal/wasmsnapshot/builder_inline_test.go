@@ -3,6 +3,7 @@ package wasmsnapshot
 import (
 	"bytes"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tetratelabs/wazero/api"
@@ -68,6 +69,27 @@ func TestEveryInlineSnapshotReadsBackItsOwnPages(t *testing.T) {
 		}
 		if !bytes.Equal(snap.Memory, want) {
 			t.Errorf("snapshot %d did not read back its own memory", i)
+		}
+	}
+}
+
+// TestAMissDiagnosticNamesEveryTierConsulted: a page found in no tier is
+// unrecoverable, and the refusal says where it looked — the container's own
+// per-trace store as well as the system cache — so a user can tell a damaged
+// container from a cold cache.
+func TestAMissDiagnosticNamesEveryTierConsulted(t *testing.T) {
+	mem := memoryOf(1)
+	regions, inline, err := EncodeMemory(mem, NewTiers(false), 0, EncodeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = MaterialiseMemory(regions, inline, NewTiers(false), uint64(len(mem)))
+	if err == nil {
+		t.Fatal("a page missing from every tier was materialised anyway")
+	}
+	for _, tier := range []string{"per-trace cache (snappages.ns)", "system cache"} {
+		if !strings.Contains(err.Error(), tier) {
+			t.Errorf("the diagnostic does not name the %s: %v", tier, err)
 		}
 	}
 }

@@ -11,9 +11,12 @@
 package wasmsnapshot
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/tetratelabs/wazero/internal/boundarylog"
 	"github.com/tetratelabs/wazero/internal/testing/require"
 )
 
@@ -88,4 +91,93 @@ func TestSlicePolicySealsAfter(t *testing.T) {
 	require.True(t, both.sealsAfter(10, 0))
 	require.True(t, both.sealsAfter(0, 2048))
 	require.False(t, both.sealsAfter(9, 1023))
+}
+
+// TestSliceEndingOfEveryTruncationKind pins the one mapping between the
+// streaming replay's truncation report and the manifest's `ending`
+// (`WASM-Replay-Snapshots-And-Slices.md` §7, "How a slice set ends"). A kind
+// this build does not know is refused, never written as a known ending.
+func TestSliceEndingOfEveryTruncationKind(t *testing.T) {
+	for _, tc := range []struct {
+		in   *boundarylog.TruncationError
+		want SliceEnding
+	}{
+		{nil, SliceEndingComplete},
+		{&boundarylog.TruncationError{Kind: boundarylog.TruncatedUnterminated}, SliceEndingTruncatedUnterminated},
+		{&boundarylog.TruncationError{Kind: boundarylog.TruncatedMidRecord}, SliceEndingTruncatedMidRecord},
+		{&boundarylog.TruncationError{Kind: boundarylog.TruncatedMidCrossing}, SliceEndingTruncatedMidCrossing},
+	} {
+		got, err := SliceEndingOf(tc.in)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+		require.True(t, got.valid())
+	}
+	_, err := SliceEndingOf(&boundarylog.TruncationError{Kind: boundarylog.TruncationKind(99)})
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(), "unknown"), err.Error())
+}
+
+// TestLoadSliceManifestRefusesAnUnstatedEnding: a manifest that does not say
+// how its stream ended — a version-1 manifest, or a version-2 one with the
+// field missing or misspelt — cannot be read as a complete set.
+func TestLoadSliceManifestRefusesAnUnstatedEnding(t *testing.T) {
+	dir := t.TempDir()
+	load := func(body string) error {
+		path := filepath.Join(dir, SliceManifestName)
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
+		_, err := LoadSliceManifest(path)
+		return err
+	}
+
+	err := load(`{"version":1,"program":"m.wasm","total_points":3,"slices":[]}`)
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(), "manifest version 1"), err.Error())
+
+	for _, body := range []string{
+		`{"version":2,"program":"m.wasm","total_points":3,"slices":[]}`,
+		`{"version":2,"program":"m.wasm","total_points":3,"ending":"truncated","slices":[]}`,
+	} {
+		err := load(body)
+		require.Error(t, err)
+		require.True(t, strings.Contains(err.Error(), "no known stream ending"), err.Error())
+	}
+
+	for _, e := range []SliceEnding{
+		SliceEndingComplete, SliceEndingTruncatedUnterminated,
+		SliceEndingTruncatedMidRecord, SliceEndingTruncatedMidCrossing,
+	} {
+		require.NoError(t, load(`{"version":2,"program":"m.wasm","total_points":3,"ending":"`+
+			string(e)+`","slices":[]}`))
+	}
+}
+
+// TestWriteFileAtomicallyLeavesOnlyTheFinalFile: the write goes through a
+// temporary name in the same directory, replaces an existing file whole, and
+// leaves nothing else behind — including when it fails.
+func TestWriteFileAtomicallyLeavesOnlyTheFinalFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, SliceManifestName)
+
+	require.NoError(t, writeFileAtomically(path, []byte("first\n"), 0o644))
+	require.NoError(t, writeFileAtomically(path, []byte("second\n"), 0o644))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "second\n", string(got))
+	st, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o644), st.Mode().Perm())
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Equal(t, 1, len(entries), "a temporary file was left beside the manifest")
+
+	// The rename cannot replace a directory; the temporary file must not
+	// survive the failure.
+	blocked := filepath.Join(dir, "blocked")
+	require.NoError(t, os.Mkdir(blocked, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(blocked, "x"), nil, 0o644))
+	require.Error(t, writeFileAtomically(blocked, []byte("x"), 0o644))
+	entries, err = os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Equal(t, 2, len(entries), "a failed write left its temporary file behind")
 }

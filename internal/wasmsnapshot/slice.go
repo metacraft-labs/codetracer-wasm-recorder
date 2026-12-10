@@ -12,6 +12,16 @@ package wasmsnapshot
 //	quiescent point 10 (base) → snapshot → slice 1 sealed → emit slice 1
 //	page unloads              → seal final slice + manifest
 //
+// # How a slice set ends
+//
+// Every slice container and the manifest are written under a temporary name
+// and renamed into place, the manifest last. A reader that sees a slice file
+// therefore sees a whole one, and a reader that sees the manifest sees a
+// finished set. The manifest also states how the boundary stream ended —
+// `complete`, or the kind of truncation the streaming replay reported — so a
+// prefix of a recording whose page was killed is never mistaken for the whole
+// of it. See `SliceEnding`.
+//
 // # Why a slice is independently materialisable
 //
 // Every slice opens with a **base snapshot**: a complete resume point, because
@@ -54,9 +64,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/internal/boundarylog"
 	"github.com/tetratelabs/wazero/tracewriter"
 )
 
@@ -157,19 +169,81 @@ type SliceManifest struct {
 	Version int `json:"version"`
 	// Program is the recorded program's name.
 	Program string `json:"program"`
-	// TotalPoints is the number of quiescent points the whole recording had,
-	// so a consumer can tell a complete slice set from a truncated one.
+	// TotalPoints is the number of quiescent points the replay reached. On
+	// its own it cannot tell a complete slice set from a truncated one — a
+	// prefix of a recording has a point count too — which is what `Ending`
+	// is for.
 	TotalPoints int `json:"total_points"`
+	// Ending states how the boundary stream the set was replayed from ended:
+	// `complete`, or the kind of truncation. Anything but `complete` means
+	// the set covers a prefix of the recording, faithfully, and not the whole
+	// of it.
+	Ending SliceEnding `json:"ending"`
 	// Slices are the sealed slices, in order. Their ranges tile [0,
 	// TotalPoints-1] exactly: slice i's EndPoint is slice i+1's BasePoint.
 	Slices []SliceInfo `json:"slices"`
+}
+
+// SliceEnding is how the boundary stream a slice set was replayed from ended
+// (`WASM-Replay-Snapshots-And-Slices.md` §7, "How a slice set ends").
+//
+// The truncated values are spelled after `boundarylog.TruncationKind`, which
+// is what classifies them; `SliceEndingOf` is the one mapping between the two.
+type SliceEnding string
+
+const (
+	// SliceEndingComplete: the stream ended with its End frame (or the
+	// recording was a finished `.ct`, which is refused unless it has one).
+	SliceEndingComplete SliceEnding = "complete"
+	// SliceEndingTruncatedUnterminated: every frame was whole, but the End
+	// frame never came — the page was killed between two records.
+	SliceEndingTruncatedUnterminated SliceEnding = "TruncatedUnterminated"
+	// SliceEndingTruncatedMidRecord: the stream stopped inside a frame.
+	SliceEndingTruncatedMidRecord SliceEnding = "TruncatedMidRecord"
+	// SliceEndingTruncatedMidCrossing: the stream ended with an exported call
+	// entered and never returned; that call is not in any slice.
+	SliceEndingTruncatedMidCrossing SliceEnding = "TruncatedMidCrossing"
+)
+
+// SliceEndingOf maps a streaming replay's truncation report to the manifest's
+// ending. nil — no truncation — is `complete`.
+func SliceEndingOf(t *boundarylog.TruncationError) (SliceEnding, error) {
+	if t == nil {
+		return SliceEndingComplete, nil
+	}
+	switch t.Kind {
+	case boundarylog.TruncatedUnterminated:
+		return SliceEndingTruncatedUnterminated, nil
+	case boundarylog.TruncatedMidRecord:
+		return SliceEndingTruncatedMidRecord, nil
+	case boundarylog.TruncatedMidCrossing:
+		return SliceEndingTruncatedMidCrossing, nil
+	default:
+		// Refused rather than defaulted: a kind this code does not know
+		// written as any known ending would misstate the set.
+		return "", fmt.Errorf("wasmsnapshot: unknown boundary-stream truncation kind %d", int(t.Kind))
+	}
+}
+
+// valid reports whether e is one of the endings this build writes.
+func (e SliceEnding) valid() bool {
+	switch e {
+	case SliceEndingComplete, SliceEndingTruncatedUnterminated,
+		SliceEndingTruncatedMidRecord, SliceEndingTruncatedMidCrossing:
+		return true
+	}
+	return false
 }
 
 // SliceManifestName is the manifest's filename inside the slice directory.
 const SliceManifestName = "slices.manifest.json"
 
 // SliceManifestVersion is the schema revision `SliceManifest` is written at.
-const SliceManifestVersion = 1
+//
+// Version 2 added `ending`. A version-1 manifest is refused rather than read
+// as complete: it was written the same way whether or not its stream was
+// truncated, so nothing in it can say which.
+const SliceManifestVersion = 2
 
 // SliceOptions configures slice production.
 type SliceOptions struct {
@@ -387,23 +461,39 @@ func (w *SliceWriter) seal(endPoint int) error {
 		return err
 	}
 
+	// The container is built in a staging directory beside the set and
+	// renamed into place only once it is whole (§7, "How a slice set ends").
+	// The trace writer names the file after the program, and that name is
+	// also written into `meta.dat`, so the temporary name is the directory's
+	// rather than the file's. Being inside `Dir` keeps the rename on one
+	// filesystem, where it is atomic.
+	staging, err := os.MkdirTemp(w.opts.Dir, ".slice-staging-*")
+	if err != nil {
+		return fmt.Errorf("wasmsnapshot: staging slice %d: %w", s.index, err)
+	}
+	defer os.RemoveAll(staging)
+
 	name := SliceProgramName(w.opts.Program, s.index)
-	if err := s.recorder.ProduceTrace(w.opts.Dir, name, w.opts.Workdir); err != nil {
+	if err := s.recorder.ProduceTrace(staging, name, w.opts.Workdir); err != nil {
 		return fmt.Errorf("wasmsnapshot: producing slice %d's trace: %w", s.index, err)
 	}
 	file := sliceContainerName(w.opts.Program, s.index)
-	path := filepath.Join(w.opts.Dir, file)
-	if _, err := os.Stat(path); err != nil {
+	stagedPath := filepath.Join(staging, file)
+	if _, err := os.Stat(stagedPath); err != nil {
 		return fmt.Errorf(
 			"wasmsnapshot: the trace writer was expected to produce slice %d at %s: %w",
-			s.index, path, err)
+			s.index, stagedPath, err)
 	}
 
 	// The snapshot namespaces go INSIDE the slice container (§6). This is what
 	// makes the file a self-sufficient unit: trace bytes plus the base
 	// snapshot plus every page that snapshot references.
-	if err := s.builder.AttachTo(path); err != nil {
+	if err := s.builder.AttachTo(stagedPath); err != nil {
 		return fmt.Errorf("wasmsnapshot: attaching slice %d's snapshots: %w", s.index, err)
+	}
+	path := filepath.Join(w.opts.Dir, file)
+	if err := renameIntoPlace(stagedPath, path); err != nil {
+		return fmt.Errorf("wasmsnapshot: sealing slice %d: %w", s.index, err)
 	}
 	st, err := os.Stat(path)
 	if err != nil {
@@ -432,9 +522,20 @@ func (w *SliceWriter) seal(endPoint int) error {
 
 // Finish seals the slice still open and writes the manifest. It returns the
 // manifest and the path it was written to.
-func (w *SliceWriter) Finish() (*SliceManifest, string, error) {
+//
+// `truncation` is how the boundary stream ended, as the streaming replay
+// reported it (`boundarylog.StreamResult.Truncation`); nil means the stream
+// ended cleanly, as a finished recording always does. It is recorded as the
+// manifest's `Ending`, and it is a required argument rather than an option so
+// a caller cannot write a truncated set's manifest without deciding what it
+// says.
+func (w *SliceWriter) Finish(truncation *boundarylog.TruncationError) (*SliceManifest, string, error) {
 	if w.finished {
 		return nil, "", fmt.Errorf("wasmsnapshot: the slice set is already finished")
+	}
+	ending, err := SliceEndingOf(truncation)
+	if err != nil {
+		return nil, "", err
 	}
 	w.finished = true
 	if w.open != nil {
@@ -462,6 +563,7 @@ func (w *SliceWriter) Finish() (*SliceManifest, string, error) {
 		Version:     SliceManifestVersion,
 		Program:     w.opts.Program,
 		TotalPoints: w.lastPoint + 1,
+		Ending:      ending,
 		Slices:      w.sealed,
 	}
 	if err := checkTiling(m.Slices); err != nil {
@@ -472,8 +574,10 @@ func (w *SliceWriter) Finish() (*SliceManifest, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	// Last, and by rename: the manifest's appearance is what says the set is
+	// finished, so it must never be observable half-written.
 	path := filepath.Join(w.opts.Dir, SliceManifestName)
-	if err := os.WriteFile(path, append(raw, '\n'), 0o644); err != nil {
+	if err := writeFileAtomically(path, append(raw, '\n'), 0o644); err != nil {
 		return nil, "", fmt.Errorf("wasmsnapshot: writing the slice manifest: %w", err)
 	}
 	return m, path, nil
@@ -529,7 +633,84 @@ func LoadSliceManifest(path string) (*SliceManifest, error) {
 			"%s is manifest version %d; this build writes and reads version %d",
 			path, m.Version, SliceManifestVersion)
 	}
+	if !m.Ending.valid() {
+		// Including an absent one: a manifest that does not say how its
+		// stream ended cannot be read as complete.
+		return nil, fmt.Errorf(
+			"%s states no known stream ending (got %q); expected %q or a truncation kind",
+			path, m.Ending, SliceEndingComplete)
+	}
 	return &m, nil
+}
+
+// ---------------------------------------------------------------------------
+// Writing into place
+// ---------------------------------------------------------------------------
+
+// writeFileAtomically writes `data` to `path` under a temporary name in the
+// same directory and renames it into place, so `path` is either absent or
+// whole — never a prefix a reader could take for the finished file.
+func writeFileAtomically(path string, data []byte, perm os.FileMode) (err error) {
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	f, err := os.CreateTemp(dir, "."+base+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err = f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err = f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return renameIntoPlace(tmp, path)
+}
+
+// renameIntoPlace moves a finished file from its temporary name to `to`.
+//
+// The file's bytes are flushed before the rename and the directory entry
+// after it: without the first, a crash could leave the final name pointing at
+// a file whose contents never reached the disk, which is exactly the
+// half-written state the rename exists to rule out.
+func renameIntoPlace(from, to string) error {
+	if err := syncPath(from); err != nil {
+		return err
+	}
+	if err := os.Rename(from, to); err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		// A directory cannot be opened for fsync there; NTFS journals the
+		// rename itself.
+		return nil
+	}
+	return syncPath(filepath.Dir(to))
+}
+
+// syncPath fsyncs a file or a directory.
+func syncPath(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("syncing %s: %w", path, err)
+	}
+	return f.Close()
 }
 
 // ---------------------------------------------------------------------------

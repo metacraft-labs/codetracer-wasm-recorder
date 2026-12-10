@@ -630,6 +630,19 @@ so `internal/wasmsnapshot/slice_test.go` can exercise both violations directly �
 a defensive check no test can reach is indistinguishable from one that does not
 work.
 
+**How a slice set ends** (§7) is stated, not inferred. Each slice container is
+built in a `.slice-staging-*` directory inside `--slice-dir` and renamed into
+place once whole; the manifest (`slices.manifest.json`, version 2) is written
+under a temporary name and renamed **last**, so its presence means the set is
+finished. Its `ending` field is `complete`, or the `TruncationKind` the streaming
+replay reported (`TruncatedUnterminated`, `TruncatedMidRecord`,
+`TruncatedMidCrossing`). `total_points` alone cannot tell the two apart — a
+prefix has a point count too — which is why `SliceWriter.Finish` takes the
+truncation as a required argument and `LoadSliceManifest` refuses a manifest
+that states no known ending, version 1 included. The pin is
+`TestSliceManifestStatesHowTheStreamEnded` in
+`cmd/wazero/slice_cli_ctsnapshots_test.go`.
+
 Sizing is the user's choice and "no slicing" is the default: `--slice-every`
 (quiescent-point interval between bases) and `--slice-bytes` (the accumulated
 **snapshot payload** — not the sealed container, whose trace half the CTFS

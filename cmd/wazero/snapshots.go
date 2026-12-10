@@ -70,8 +70,8 @@ func (o snapshotOptions) configure(
 		// installed — two writers cannot both hold `ModuleInstance.Record`,
 		// and a trace half-recorded into each would be neither.
 		opts.Recorder = nil
-		return snapshotPlan{slicing: true, finish: func(string) error {
-			return finishSlices(sw, stdOut)
+		return snapshotPlan{slicing: true, finish: func(_ string, truncation *boundarylog.TruncationError) error {
+			return finishSlices(sw, truncation, stdOut)
 		}}, nil
 	}
 
@@ -170,7 +170,7 @@ func (o snapshotOptions) configure(
 		opts.AtQuiescentPoint = chainHooks(hooks)
 	}
 
-	return snapshotPlan{finish: func(containerPath string) error {
+	return snapshotPlan{finish: func(containerPath string, _ *boundarylog.TruncationError) error {
 		if builder == nil {
 			return nil
 		}
@@ -231,13 +231,18 @@ func (o snapshotOptions) sliceWriter(rec *boundarylog.Recording) (*wasmsnapshot.
 }
 
 // finishSlices seals the last slice, writes the manifest and reports the set.
-func finishSlices(sw *wasmsnapshot.SliceWriter, stdOut io.Writer) error {
-	m, path, err := sw.Finish()
+// `truncation` is how the boundary stream ended; the manifest states it
+// (snapshot spec §7, "How a slice set ends").
+func finishSlices(sw *wasmsnapshot.SliceWriter, truncation *boundarylog.TruncationError, stdOut io.Writer) error {
+	m, path, err := sw.Finish(truncation)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(stdOut, "wrote %d slice(s) covering quiescent points 0..%d, manifest at %s\n",
 		len(m.Slices), m.TotalPoints-1, path)
+	// On a line of its own, so the line above keeps the shape scripts already
+	// read the manifest path from.
+	fmt.Fprintf(stdOut, "  stream ending: %s\n", m.Ending)
 	for _, s := range m.Slices {
 		fmt.Fprintf(stdOut, "  slice %d: points [%d,%d], %d call(s), %d snapshot(s), %d bytes -> %s\n",
 			s.Index, s.BasePoint, s.EndPoint, s.ExportCalls, s.Snapshots, s.Bytes, s.File)

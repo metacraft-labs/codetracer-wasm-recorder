@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/tetratelabs/wazero/internal/boundarylog"
 )
 
 // snapshotOptions carries the `--snapshots` / `--seek-*` command-line surface.
@@ -64,7 +66,9 @@ type snapshotPlan struct {
 	slicing bool
 	// finish runs once the replay has succeeded. `containerPath` is the
 	// produced `.ct`, or "" when slicing (or when there is no `--out-dir`).
-	finish func(containerPath string) error
+	// `truncation` is how a streamed recording ended (nil: cleanly, which a
+	// finished recording always has); a slice set's manifest records it.
+	finish func(containerPath string, truncation *boundarylog.TruncationError) error
 }
 
 // seekUnset is the `--seek-from` value meaning "no seek was requested".

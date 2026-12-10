@@ -55,5 +55,5 @@ func (o snapshotOptions) configure(
 				"point in the middle without re-executing everything before it. Drop " +
 				"--snapshots / --seek-from to materialise the recording linearly")
 	}
-	return snapshotPlan{finish: func(string) error { return nil }}, nil
+	return snapshotPlan{finish: func(string, *boundarylog.TruncationError) error { return nil }}, nil
 }

@@ -9,10 +9,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/tetratelabs/wazero/internal/boundarylog/ctbltest"
 	"github.com/tetratelabs/wazero/internal/ctfs"
 	"github.com/tetratelabs/wazero/internal/testing/require"
 	"github.com/tetratelabs/wazero/internal/wasmsnapshot"
@@ -144,6 +146,108 @@ func TestSliceFlagsRefuseIncoherentCombinations(t *testing.T) {
 			require.Equal(t, 1, code)
 			require.True(t, bytes.Contains([]byte(stderr), []byte(tc.wants)),
 				"expected %q in:\n%s", tc.wants, stderr)
+		})
+	}
+}
+
+// TestSliceManifestStatesHowTheStreamEnded: `WASM-Replay-Snapshots-And-Slices.md`
+// §7, "How a slice set ends". A streamed recording that stops without its End
+// frame still yields a valid slice set for the prefix that arrived — but the
+// manifest must say it is a prefix. A manifest that looks the same whether the
+// page unloaded or was killed lets a consumer take a truncated set for the
+// whole recording, and `total_points` cannot tell them apart: it counts the
+// points the replay reached, which is all a consumer of either set ever sees.
+//
+// The manifest is read as raw JSON on purpose, so the assertion is about the
+// bytes on disk rather than about whatever this build's decoder accepts.
+func TestSliceManifestStatesHowTheStreamEnded(t *testing.T) {
+	_, raw := repeatRecording(t, 4)
+	frames, err := ctbltest.Frames(raw)
+	require.NoError(t, err)
+
+	// cutAfterReturn is the length of the log up to and including the n-th
+	// `Return` frame: a whole-frame prefix with no End frame, which is what a
+	// page killed between two exported calls leaves behind.
+	cutAfterReturn := func(n int) int {
+		cut, returns := 5, 0 // the five-byte CTBL preamble precedes frame 0
+		for _, f := range frames {
+			cut += len(f)
+			if f[4] == ctbltest.TagReturn {
+				returns++
+				if returns == n {
+					return cut
+				}
+			}
+		}
+		t.Fatalf("the recording has only %d Return frame(s)", returns)
+		return 0
+	}
+	cut := cutAfterReturn(2)
+	// The first bytes of the next frame, and only those: the producer was cut
+	// off mid-write.
+	midRecord := cut + 3
+	require.True(t, midRecord < len(raw))
+	// Every frame of the third call except its `Return`: the call was entered
+	// and never returned.
+	third := cutAfterReturn(3)
+	var returnLen int
+	for _, f := range frames {
+		if f[4] == ctbltest.TagReturn {
+			returnLen = len(f)
+			break
+		}
+	}
+	midCrossing := third - returnLen
+	require.True(t, midCrossing > cut)
+
+	for _, tc := range []struct {
+		name       string
+		stream     []byte
+		wantEnding string
+		wantPoints float64
+		wantCalls  string
+		wantWarned bool
+	}{
+		{"complete", raw, "complete", 5, "replayed 4 exported call(s)", false},
+		{"unterminated", raw[:cut], "TruncatedUnterminated", 3, "replayed 2 exported call(s)", true},
+		{"mid-record", raw[:midRecord], "TruncatedMidRecord", 3, "replayed 2 exported call(s)", true},
+		{"mid-crossing", raw[:midCrossing], "TruncatedMidCrossing", 3, "replayed 2 exported call(s)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "slices")
+			code, stdout, stderr := runMainStreaming(t, tc.stream, []string{
+				"run",
+				"--boundary-stream=-",
+				"--slice-dir=" + dir,
+				"--slice-every=1",
+				"testdata/boundary-log/balance_calc.wasm",
+			})
+			require.Equal(t, 0, code,
+				"a truncated stream still yields the slice set of its prefix; stderr:\n%s", stderr)
+			require.True(t, bytes.Contains([]byte(stdout), []byte(tc.wantCalls)), stdout)
+			require.Equal(t, tc.wantWarned, bytes.Contains([]byte(stderr), []byte("warning:")),
+				"stderr:\n%s", stderr)
+
+			manifestRaw, err := os.ReadFile(filepath.Join(dir, wasmsnapshot.SliceManifestName))
+			require.NoError(t, err)
+			var manifest map[string]any
+			require.NoError(t, json.Unmarshal(manifestRaw, &manifest))
+			require.Equal(t, tc.wantEnding, manifest["ending"],
+				"the manifest does not state how the stream ended:\n%s", manifestRaw)
+			require.Equal(t, tc.wantPoints, manifest["total_points"])
+
+			// Everything is renamed into place: no temporary slice container,
+			// staging directory or manifest is left beside the set.
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			slices, ok := manifest["slices"].([]any)
+			require.True(t, ok, "the manifest lists no slices:\n%s", manifestRaw)
+			require.Equal(t, len(slices)+1, len(entries),
+				"the slice directory holds more than the slices and the manifest: %v", names)
 		})
 	}
 }

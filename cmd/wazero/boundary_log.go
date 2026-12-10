@@ -136,6 +136,10 @@ func doBoundaryLogReplay(ctx context.Context, req boundaryReplayRequest, stdOut 
 	}
 
 	var result boundarylog.Result
+	// truncation is how a streamed recording ended; nil for a clean end and
+	// for every finished recording, which `LoadRecording` refuses without its
+	// End frame.
+	var truncation *boundarylog.TruncationError
 	if streaming {
 		streamed, err := boundarylog.StreamingReplay(ctx, opts, stream)
 		if err != nil {
@@ -148,6 +152,7 @@ func doBoundaryLogReplay(ctx context.Context, req boundaryReplayRequest, stdOut 
 			// are faithful; the recording is a prefix and the user is told so.
 			fmt.Fprintf(stdErr, "warning: %v\n", streamed.Truncation)
 		}
+		truncation = streamed.Truncation
 		result = streamed.Result
 	} else {
 		result, err = boundarylog.Replay(ctx, opts)
@@ -195,7 +200,10 @@ func doBoundaryLogReplay(ctx context.Context, req boundaryReplayRequest, stdOut 
 		// The trace was written as slice containers, one per range, by the
 		// per-slice recorders the plan installed. There is no whole-trace
 		// recorder to drain, and `--out-dir` names no container.
-		if err := plan.finish(""); err != nil {
+		// The manifest states the truncation, so a slice set of a prefix is
+		// not mistaken for the whole recording by a consumer that never saw
+		// the warning above.
+		if err := plan.finish("", truncation); err != nil {
 			fmt.Fprintf(stdErr, "producing slices: %v\n", err)
 			return 1
 		}
@@ -212,11 +220,11 @@ func doBoundaryLogReplay(ctx context.Context, req boundaryReplayRequest, stdOut 
 			fmt.Fprintf(stdErr, "%v\n", err)
 			return 1
 		}
-		if err := plan.finish(containerPath); err != nil {
+		if err := plan.finish(containerPath, truncation); err != nil {
 			fmt.Fprintf(stdErr, "deriving replay snapshots: %v\n", err)
 			return 1
 		}
-	} else if err := plan.finish(""); err != nil {
+	} else if err := plan.finish("", truncation); err != nil {
 		// With no --out-dir there is no container to attach snapshots to.
 		// Reporting rather than silently dropping them keeps the failure
 		// visible: derived-and-discarded looks identical to never-derived.

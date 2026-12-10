@@ -276,8 +276,9 @@ func TestStreamingSlicesAreSealedBeforeTheRecordingEnds(t *testing.T) {
 	require.NoError(t, producer.err)
 	require.Nil(t, res.Truncation)
 
-	m, _, err := sw.Finish()
+	m, _, err := sw.Finish(res.Truncation)
 	require.NoError(t, err)
+	require.Equal(t, wasmsnapshot.SliceEndingComplete, m.Ending)
 	require.Equal(t, 4, len(m.Slices)) // twelve calls, sealed every three
 
 	// Slice 0 was sealed while the producer still had calls to write: after

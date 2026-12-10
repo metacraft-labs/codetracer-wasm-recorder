@@ -130,7 +130,7 @@ func produceSlices(
 	})
 	require.NoError(t, err)
 
-	m, path, err := sw.Finish()
+	m, path, err := sw.Finish(nil) // a finished recording ends cleanly
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(dir, wasmsnapshot.SliceManifestName), path)
 	run.manifest = m

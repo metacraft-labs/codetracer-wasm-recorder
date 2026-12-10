@@ -101,9 +101,13 @@ jobs:
       - name: Build recorder binary
         run: |
           set -euo pipefail
-          dev-exec cargo build --release --locked \
-            --bin codetracer-wasm-recorder
-          binary="$(pwd)/target/release/codetracer-wasm-recorder"
+          # The recorder is a Go program (go.mod; ./cmd/wazero). The dev
+          # shell links the CTFS trace writer, and
+          # CT_RECORDER_REQUIRE_WRITER=1 refuses to build a package whose
+          # recorder could not record (packaging/build-recorder.sh).
+          binary="$(pwd)/build/codetracer-wasm-recorder"
+          dev-exec env CT_RECORDER_REQUIRE_WRITER=1 \
+            bash packaging/build-recorder.sh "$binary"
           # The Nix toolchain links the binary against the Nix store's
           # dynamic loader. Point it at the standard FHS loader and drop the
           # store RUNPATH so it runs on the distributions that install

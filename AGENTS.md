@@ -772,6 +772,30 @@ which strips DWARF debug info. For testing DWARF-based stepping with Stylus, the
 should either use debug mode or add `[profile.release] debug = true` to the contract's
 Cargo.toml.
 
+# OS packages — `packaging/`
+
+The recorder installs as `codetracer-wasm-recorder` (`binary-name` in
+`packaging/recorder-metadata.yml`), not `wazero`, which stays the name of the
+development binary `just build` produces and of the flake's `packages.default`.
+The recipes were generated from a template written for the Cargo-built
+recorders; this repository is a Go module, so their build steps are maintained
+here and must survive a regeneration:
+
+* `packaging/build-recorder.sh <out>` is the one Go build (`./cmd/wazero`,
+  `-trimpath -mod=vendor`) that `build-all.sh`, the Arch `PKGBUILD`, the
+  Homebrew `head` build and the deb/rpm publish workflows share. With
+  `CGO_ENABLED` unset it builds without the CTFS writer and says so;
+  `CT_RECORDER_REQUIRE_WRITER=1` (the publish workflows) refuses that.
+* `packaging/nix/default.nix` builds through `wazero.nix`, passing a package
+  name, version and `binaryName`; with no arguments `wazero.nix` is the same
+  derivation the flake always built.
+
+`just test-packaging` (`tests/packaging-builds-the-go-recorder-test.sh`)
+builds the `.deb` through `build-all.sh`, the `PKGBUILD`, and the Nix
+derivation, installs each into an empty prefix and runs the installed binary.
+It needs `go`, `dpkg-deb` and `nix-build` with a `<nixpkgs>`; a missing tool
+fails the leg rather than skipping it.
+
 # Cross-repo test infrastructure
 
 ## Tier 1: Recording pipeline (codetracer repo)

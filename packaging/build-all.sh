@@ -14,7 +14,10 @@
 #
 # Required env (optional):
 #   CT_RECORDER_BINARY  Pre-built binary path. If unset, the script
-#                       runs `cargo build --release` to produce one.
+#                       builds one with packaging/build-recorder.sh (`go
+#                       build ./cmd/wazero`; this repository is a Go module).
+#                       Run it inside the dev shell for a binary that links
+#                       the CTFS trace writer; see that script's header.
 #   CT_PACKAGING_CHANNELS  Comma-separated list to limit which
 #                       channels to build (default: all).
 
@@ -43,9 +46,9 @@ CHANNELS="${CT_PACKAGING_CHANNELS:-homebrew,nix,aur,deb,rpm}"
 # --- Locate / build the recorder binary -------------------------------
 
 if [[ -z "${CT_RECORDER_BINARY:-}" ]]; then
-  echo "[m11] CT_RECORDER_BINARY unset — running cargo build --release"
-  (cd "$REPO_ROOT" && cargo build --release --locked --bin "$BINARY_NAME")
-  CT_RECORDER_BINARY="$REPO_ROOT/target/release/$BINARY_NAME"
+  echo "[m11] CT_RECORDER_BINARY unset — building it with go build"
+  CT_RECORDER_BINARY="$DIST/bin/$BINARY_NAME"
+  bash "$PKG_ROOT/build-recorder.sh" "$CT_RECORDER_BINARY"
 fi
 
 if [[ ! -f "$CT_RECORDER_BINARY" ]]; then
@@ -86,10 +89,10 @@ build_nix() {
     nix-build packaging/nix/default.nix \
       --arg srcOverride ./. \
       --argstr version "$VERSION" \
-      -o "$DIST/nix/result") || {
-    echo "::warning::nix-build failed; the derivation may need adjustment"
-    return 0
-  }
+      -o "$DIST/nix/result")
+  # A failed build is an error, not a warning: reporting it as a warning
+  # and returning 0 is how a derivation that could not build at all (it
+  # once read a Cargo.lock this Go repository does not have) went unnoticed.
 }
 
 build_aur() {

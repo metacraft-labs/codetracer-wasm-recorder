@@ -77,6 +77,7 @@ var tests = map[string]testCase{
 	"huge binary":                  {f: testHugeBinary},
 
 	"active data segment is dropped at instantiation": {f: testActiveDataSegmentIsDroppedAtInstantiation},
+	"element global.get must match the element type":  {f: testElementGlobalGetMustMatchTheElementType},
 }
 
 func TestEngineCompiler(t *testing.T) {
@@ -945,6 +946,53 @@ func testActiveDataSegmentIsDroppedAtInstantiation(t *testing.T, r wazero.Runtim
 	v, ok := mod.Memory().ReadUint32Le(0)
 	require.True(t, ok)
 	require.Equal(t, uint32(7), v)
+}
+
+// testElementGlobalGetMustMatchTheElementType: an element segment item written
+// as `global.get` takes the global's value as its reference, unconverted, so
+// the WebAssembly spec only accepts a global of the segment's own reference
+// type. A module that could name an i64 global there would mint a reference
+// from an integer of its choosing: a funcref, which `call_indirect`
+// dereferences, or an externref, which the host receives as one of its own.
+// Such a module has to fail validation.
+// https://webassembly.github.io/spec/core/valid/modules.html#element-segments
+//
+// The module is assembled by hand because the test encoder writes only
+// active segments of function indices.
+func testElementGlobalGetMustMatchTheElementType(t *testing.T, r wazero.Runtime) {
+	section := func(id wasm.SectionID, payload ...byte) []byte {
+		return append([]byte{id, byte(len(payload))}, payload...)
+	}
+	// (global i64 (i64.const 0x4141))
+	globalI64 := section(wasm.SectionIDGlobal, 1, wasm.ValueTypeI64, 0, /* immutable */
+		wasm.OpcodeI64Const, 0xc1, 0x82, 0x01, wasm.OpcodeEnd)
+	for _, tc := range []struct {
+		name         string
+		table, elems []byte
+	}{
+		{
+			name:  "passive externref segment", // (table 1 externref) (elem externref (global.get 0))
+			table: section(wasm.SectionIDTable, 1, wasm.RefTypeExternref, 0 /* no max */, 1),
+			elems: section(wasm.SectionIDElement, 1,
+				5 /* passive, reftype, vec(expr) */, wasm.RefTypeExternref,
+				1, wasm.OpcodeGlobalGet, 0, wasm.OpcodeEnd),
+		},
+		{
+			name:  "active funcref segment", // (table 1 funcref) (elem (i32.const 0) funcref (global.get 0))
+			table: section(wasm.SectionIDTable, 1, wasm.RefTypeFuncref, 0 /* no max */, 1),
+			elems: section(wasm.SectionIDElement, 1,
+				4 /* active on table 0, offset, vec(expr) */, wasm.OpcodeI32Const, 0, wasm.OpcodeEnd,
+				1, wasm.OpcodeGlobalGet, 0, wasm.OpcodeEnd),
+		},
+	} {
+		bin := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00} // magic, version 1
+		bin = append(bin, tc.table...)
+		bin = append(bin, globalI64...)
+		bin = append(bin, tc.elems...)
+		_, err := r.CompileModule(testCtx, bin)
+		require.Error(t, err, tc.name)
+		require.Contains(t, err.Error(), "element[0].init[0] global index 0 has type i64", tc.name)
+	}
 }
 
 func testMultipleInstantiation(t *testing.T, r wazero.Runtime) {

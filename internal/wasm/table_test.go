@@ -358,13 +358,13 @@ func TestModule_validateTable(t *testing.T) {
 		tc := tt
 
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, _, tables, err := tc.input.AllDeclarations()
+			_, globals, _, tables, err := tc.input.AllDeclarations()
 			require.NoError(t, err)
 
-			err = tc.input.validateTable(api.CoreFeaturesV1, tables, maxTableIndex)
+			err = tc.input.validateTable(api.CoreFeaturesV1, tables, globals, maxTableIndex)
 			require.NoError(t, err)
 
-			err = tc.input.validateTable(api.CoreFeaturesV1, tables, maxTableIndex)
+			err = tc.input.validateTable(api.CoreFeaturesV1, tables, globals, maxTableIndex)
 			require.NoError(t, err)
 		})
 	}
@@ -571,7 +571,11 @@ func TestModule_validateTable_Errors(t *testing.T) {
 		{
 			name: "constant derived element offset - global out of range",
 			input: &Module{
-				ImportGlobalCount: 50,
+				ImportSection: []Import{
+					{Type: ExternTypeGlobal, DescGlobal: GlobalType{ValType: ValueTypeFuncref}},
+					{Type: ExternTypeGlobal, DescGlobal: GlobalType{ValType: ValueTypeFuncref}},
+				},
+				ImportGlobalCount: 2,
 				TypeSection:       []FunctionType{{}},
 				TableSection:      []Table{{Min: 1}},
 				FunctionSection:   []Index{0},
@@ -587,6 +591,47 @@ func TestModule_validateTable_Errors(t *testing.T) {
 				},
 			},
 			expectedErr: "element[0].init[1] global index 100 out of range",
+		},
+		{
+			name: "element init global.get of a numeric global - passive externref",
+			input: &Module{
+				ImportSection:     []Import{{Type: ExternTypeGlobal, DescGlobal: GlobalType{ValType: ValueTypeI64}}},
+				ImportGlobalCount: 1,
+				TableSection:      []Table{{Type: RefTypeExternref, Min: 1}},
+				ElementSection: []ElementSegment{
+					{
+						Mode: ElementModePassive, Type: RefTypeExternref,
+						Init: []Index{ElementInitNullReference, WrapGlobalIndexAsElementInit(0)},
+					},
+				},
+			},
+			expectedErr: "element[0].init[1] global index 0 has type i64, but the element type is externref",
+		},
+		{
+			name: "element init global.get of a numeric global - active funcref, module-defined global",
+			input: &Module{
+				TableSection:  []Table{{Type: RefTypeFuncref, Min: 1}},
+				GlobalSection: []Global{{Type: GlobalType{ValType: ValueTypeI32}}},
+				ElementSection: []ElementSegment{
+					{
+						OffsetExpr: ConstantExpression{Opcode: OpcodeI32Const, Data: const0},
+						Type:       RefTypeFuncref, Init: []Index{WrapGlobalIndexAsElementInit(0)},
+					},
+				},
+			},
+			expectedErr: "element[0].init[0] global index 0 has type i32, but the element type is funcref",
+		},
+		{
+			name: "element init global.get of the other reference type",
+			input: &Module{
+				ImportSection:     []Import{{Type: ExternTypeGlobal, DescGlobal: GlobalType{ValType: ValueTypeExternref}}},
+				ImportGlobalCount: 1,
+				TableSection:      []Table{{Type: RefTypeFuncref, Min: 1}},
+				ElementSection: []ElementSegment{
+					{Mode: ElementModePassive, Type: RefTypeFuncref, Init: []Index{WrapGlobalIndexAsElementInit(0)}},
+				},
+			},
+			expectedErr: "element[0].init[0] global index 0 has type externref, but the element type is funcref",
 		},
 		{
 			name: "imported global derived element offset - missing table",
@@ -710,9 +755,9 @@ func TestModule_validateTable_Errors(t *testing.T) {
 		tc := tt
 
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, _, tables, err := tc.input.AllDeclarations()
+			_, globals, _, tables, err := tc.input.AllDeclarations()
 			require.NoError(t, err)
-			err = tc.input.validateTable(api.CoreFeaturesV1, tables, maxTableIndex)
+			err = tc.input.validateTable(api.CoreFeaturesV1, tables, globals, maxTableIndex)
 			require.EqualError(t, err, tc.expectedErr)
 		})
 	}

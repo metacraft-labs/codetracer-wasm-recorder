@@ -154,7 +154,9 @@ type Reference = uintptr
 
 // validateTable ensures any ElementSegment is valid. This caches results via Module.validatedActiveElementSegments.
 // Note: limitsType are validated by decoders, so not re-validated here.
-func (m *Module) validateTable(enabledFeatures api.CoreFeatures, tables []Table, maximumTableIndex uint32) error {
+//
+// globals is the declared type of every global the module can refer to, imported ones first (see AllDeclarations).
+func (m *Module) validateTable(enabledFeatures api.CoreFeatures, tables []Table, globals []GlobalType, maximumTableIndex uint32) error {
 	if len(tables) > int(maximumTableIndex) {
 		return fmt.Errorf("too many tables in a module: %d given with limit %d", len(tables), maximumTableIndex)
 	}
@@ -163,7 +165,7 @@ func (m *Module) validateTable(enabledFeatures api.CoreFeatures, tables []Table,
 
 	// Create bounds checks as these can err prior to instantiation
 	funcCount := m.ImportFunctionCount + m.SectionElementCount(SectionIDFunction)
-	globalsCount := m.ImportGlobalCount + m.SectionElementCount(SectionIDGlobal)
+	globalsCount := uint32(len(globals))
 
 	// Now, we have to figure out which table elements can be resolved before instantiation and also fail early if there
 	// are any imported globals that are known to be invalid by their declarations.
@@ -181,6 +183,15 @@ func (m *Module) validateTable(enabledFeatures api.CoreFeatures, tables []Table,
 			if ok {
 				if index >= globalsCount {
 					return fmt.Errorf("%s[%d].init[%d] global index %d out of range", SectionIDName(SectionIDElement), idx, ei, index)
+				}
+				// Instantiation stores the global's value as the item's reference, unconverted (applyElements,
+				// buildElementInstances), so the global must hold a reference of the segment's own type, as the
+				// spec requires. Any other type would let a module mint a reference from an integer it chose: a
+				// funcref, which call_indirect dereferences, or an externref, which the host receives.
+				// https://webassembly.github.io/spec/core/valid/modules.html#element-segments
+				if vt := globals[index].ValType; vt != elem.Type {
+					return fmt.Errorf("%s[%d].init[%d] global index %d has type %s, but the element type is %s",
+						SectionIDName(SectionIDElement), idx, ei, index, ValueTypeName(vt), RefTypeName(elem.Type))
 				}
 			} else {
 				if elem.Type == RefTypeExternref {

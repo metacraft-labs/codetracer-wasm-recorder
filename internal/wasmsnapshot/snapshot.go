@@ -51,7 +51,9 @@ const NullElement int32 = -1
 // running and the WASM stack is empty. So a snapshot has no execution-context
 // field. Leaving the interpreter's stack out is also what makes the format
 // engine-independent, so any engine can resume from it. A snapshot taken
-// inside a call would need that stack, so this package does not take one.
+// inside a call would need that stack, which is why Capture may be called
+// only at a quiescent point. Capture cannot tell one from the inside of a
+// call, so keeping to that is its caller's job (see Capture).
 //
 // The segment drop state is `DroppedData` and `DroppedElements`. The bulk
 // memory instructions `data.drop` and `elem.drop` change what a later

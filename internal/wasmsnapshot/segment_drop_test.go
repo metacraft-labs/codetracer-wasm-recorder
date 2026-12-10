@@ -590,10 +590,12 @@ func TestAPassiveExternrefSegmentIsLiveUntilDropped(t *testing.T) {
 		"the restored externref segment trapped differently: %v", trap)
 }
 
-// TestARefusedRestoreWritesNothing: Restore checks the segments before it
-// writes memory, globals or tables, so a snapshot it refuses leaves the module
-// exactly as it was rather than half-restored.
-func TestARefusedRestoreWritesNothing(t *testing.T) {
+// TestARestoreRefusedForItsSegmentsWritesNothing: Restore checks the segment
+// drop state before it writes memory, globals or tables, so a snapshot refused
+// for its segments leaves the module exactly as it was. That holds for this
+// refusal only: a mismatch the memory, global or table checks find is reported
+// after the parts before it were written (see Restore).
+func TestARestoreRefusedForItsSegmentsWritesNothing(t *testing.T) {
 	ctx := context.Background()
 	rt := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigInterpreter())
 	defer func() { _ = rt.Close(ctx) }()

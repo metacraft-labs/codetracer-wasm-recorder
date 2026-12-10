@@ -16,8 +16,8 @@
 // periodic memory snapshots during that replay so any sub-range can be
 // materialised on demand, exactly as MCR checkpoints do for native recordings.
 //
-// Four properties are load-bearing and each is enforced by code here rather
-// than left to convention:
+// Four properties are load-bearing and each is enforced by code rather than
+// left to convention:
 //
 //  1. **Snapshots are taken at quiescent points only.** A quiescent point is
 //     a moment when no exported function is executing. The WASM stack is
@@ -27,7 +27,9 @@
 //     snapshot holds exactly those four. No engine-internal execution context
 //     has to be captured, which is what makes such a snapshot resumable by any
 //     engine. `quiescent.go` identifies quiescent points from the boundary log
-//     alone.
+//     alone, and the boundary replay calls `Capture` only there
+//     (`boundarylog.Options.AtQuiescentPoint`); `Capture` itself cannot tell
+//     a quiescent point from the inside of a call.
 //
 //  2. **Snapshots are derived data.** They are fully reconstructible from
 //     `(module + boundary log)` and may be discarded and re-derived at a

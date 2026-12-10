@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -282,4 +283,116 @@ func TestAStrayValueRunAtTheEndOfAStreamIsAnError(t *testing.T) {
 	require.True(t, strings.Contains(err.Error(), "has no matching open export frame"),
 		"got: %v", err)
 	require.Equal(t, 1, groups, "the complete call before the stray run is still delivered")
+}
+
+// TestACallNamingAnUnseenFunctionIsRefused: a `Call` record names its function
+// by the index of a `Function` record already written. An index one past the
+// last one seen — the first that does not exist — is a damaged recording, and
+// decoding it reports that rather than failing in some other way.
+func TestACallNamingAnUnseenFunctionIsRefused(t *testing.T) {
+	for _, seen := range []int{0, 1} {
+		b := newRecordingBuilder("unseen-function")
+		if seen > 0 {
+			b.functionID("run", b.pathID("/src/x.wat"), 1)
+		}
+		b.events = append(b.events, map[string]any{
+			"Call": map[string]any{"function_id": float64(seen), "args": []any{}},
+		})
+		_, err := DecodeRecording(b.log(), "unseen-function")
+		require.Error(t, err)
+		require.True(t, strings.Contains(err.Error(), "references function_id"),
+			"%d Function record(s) seen: %v", seen, err)
+	}
+}
+
+// TestARealmMarkerWhoseIndexOverflowsIsNotAnImportMarker: an import index is
+// a u32. A marker spelling a larger number is not one this package can read,
+// and an unreadable marker is ignored rather than reinterpreted — in
+// particular it must not wrap around to import #0 and bracket an import it
+// does not name.
+func TestARealmMarkerWhoseIndexOverflowsIsNotAnImportMarker(t *testing.T) {
+	b := newRecordingBuilder("overflow-marker")
+	b.export("run", 0, "/src/lib.rs", 3, []jsValue{jsInt(1)}, []jsValue{jsInt(2)}, func() {
+		pid := b.pathID("/src/lib.rs")
+		b.values(pid, 3, "import #0", "arg", []jsValue{jsInt(5)})
+		b.marker("recv", "wasm import #4294967296", "")
+		b.values(pid, 3, "import #0", "ret", []jsValue{jsInt(6)})
+		b.marker("send", "wasm import #4294967296", "")
+	})
+	rec, err := DecodeRecording(b.log(), "overflow-marker")
+	require.NoError(t, err)
+	require.False(t, rec.MarkersIdentifyImports,
+		"a marker with an unreadable index was taken as an import marker")
+	imports := importCrossings(rec)
+	require.Equal(t, 1, len(imports))
+	require.Equal(t, uint32(0), imports[0].Index)
+	require.Equal(t, []rawValue{{"Int", "6"}}, imports[0].Results)
+}
+
+// TestACrossingOrderDivergenceNamesTheRecordedCrossing: when the module makes
+// fewer host calls than were recorded, the next exported call finds the
+// recording still sitting on an import crossing. The divergence names that
+// crossing as what was recorded, so the user can see which call went missing.
+func TestACrossingOrderDivergenceNamesTheRecordedCrossing(t *testing.T) {
+	b := newRecordingBuilder("one-too-many")
+	body := func(extra bool) func() {
+		return func() {
+			b.importCall(0, "/src/imports_demo.wat", 1,
+				[]jsValue{jsInt(5), jsInt(10)}, []jsValue{jsInt(15)})
+			b.importCall(1, "/src/imports_demo.wat", 1, []jsValue{jsInt(15)}, nil)
+			if extra {
+				// One more than the module makes.
+				b.importCall(1, "/src/imports_demo.wat", 1, []jsValue{jsInt(15)}, nil)
+			}
+		}
+	}
+	b.export("run", 0, "/src/imports_demo.wat", 1,
+		[]jsValue{jsInt(5)}, []jsValue{jsInt(30)}, body(true))
+	b.export("run", 0, "/src/imports_demo.wat", 1,
+		[]jsValue{jsInt(5)}, []jsValue{jsInt(30)}, body(false))
+	dir := b.write(t, t.TempDir())
+
+	_, err := replayFixture(t, importsDemoWasm, dir, nil)
+	require.Error(t, err)
+	var d *DivergenceError
+	require.True(t, errors.As(err, &d), "want a *DivergenceError, got %T: %v", err, err)
+	require.Equal(t, "crossing order", d.What)
+	require.Equal(t, "crossing #3: import #1", d.Recorded)
+	require.Equal(t, `crossing #4: export "run"`, d.Where)
+}
+
+// TestProviderGlobalsCarryEveryBitOfTheirValue: an imported global the
+// recording supplies is defined by the synthesised provider module with a
+// constant initialiser, and the guest must observe exactly the recorded
+// value. The values here set bits in every byte, which a value like -0.25
+// (two zero low bytes) does not.
+func TestProviderGlobalsCarryEveryBitOfTheirValue(t *testing.T) {
+	ctx := context.Background()
+	rt := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigInterpreter())
+	defer func() { require.NoError(t, rt.Close(ctx)) }()
+
+	spec := &providerSpec{
+		module: "env",
+		globals: []ImportedGlobal{
+			{Module: "env", Name: "i32", Type: "i32", Value: "-1431655766"},          // 0xaaaaaaaa
+			{Module: "env", Name: "i64", Type: "i64", Value: "-6148914691236517206"}, // 0xaaaaaaaaaaaaaaaa
+			{Module: "env", Name: "f32", Type: "f32", Value: "3.1415927"},
+			{Module: "env", Name: "f64", Type: "f64", Value: "3.141592653589793"},
+		},
+	}
+	bin, err := spec.encode()
+	require.NoError(t, err)
+	mod, err := rt.InstantiateWithConfig(ctx, bin, wazero.NewModuleConfig().WithName("env"))
+	require.NoError(t, err)
+
+	for name, want := range map[string]uint64{
+		"i32": 0xaaaaaaaa,
+		"i64": 0xaaaaaaaaaaaaaaaa,
+		"f32": uint64(math.Float32bits(float32(3.1415927))),
+		"f64": math.Float64bits(math.Pi),
+	} {
+		g := mod.ExportedGlobal(name)
+		require.True(t, g != nil, name)
+		require.Equal(t, want, g.Get(), "global %s", name)
+	}
 }

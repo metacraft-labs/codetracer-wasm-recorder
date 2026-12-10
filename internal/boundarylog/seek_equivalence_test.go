@@ -13,6 +13,7 @@ package boundarylog_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -710,6 +711,19 @@ func errorsAs(err error, target **boundarylog.DivergenceError) bool {
 // version field to `SnapshotFormatVersion + 1`.
 func futureVersionStreams(t *testing.T, ctDir string) map[string][]byte {
 	t.Helper()
+	streams := derivedStreams(t, ctDir)
+	idx := streams[wasmsnapshot.NamespaceIndex]
+	require.True(t, len(idx) > 6)
+	// Version is a u16 LE at offset 4 of the `SNPI` header.
+	idx[4] = byte(wasmsnapshot.SnapshotFormatVersion + 1)
+	idx[5] = 0
+	return streams
+}
+
+// derivedStreams derives a real snapshot set over the recording at every
+// quiescent point and returns its stream images, unattached.
+func derivedStreams(t *testing.T, ctDir string) map[string][]byte {
+	t.Helper()
 	h := newHarness(t, ctDir)
 	points, err := wasmsnapshot.QuiescentPoints(h.rec)
 	require.NoError(t, err)
@@ -728,14 +742,68 @@ func futureVersionStreams(t *testing.T, ctDir string) map[string][]byte {
 		},
 	})
 	require.NoError(t, err)
+	return builder.Streams()
+}
 
-	streams := builder.Streams()
-	idx := streams[wasmsnapshot.NamespaceIndex]
-	require.True(t, len(idx) > 6)
-	// Version is a u16 LE at offset 4 of the `SNPI` header.
-	idx[4] = byte(wasmsnapshot.SnapshotFormatVersion + 1)
-	idx[5] = 0
-	return streams
+// TestThePreviousSnapshotVersionDegradesToLinearReplay: format version 2 kept
+// the segment drop state inside `snaptab.dat` and had no `snapseg.dat`. A
+// container written then must not be read as the current layout — whichever
+// of its versioned records a reader meets first, the index or the page-store
+// sidecar, it is the version gate's diagnostic, and the recording still
+// materialises by linear replay to the right result.
+func TestThePreviousSnapshotVersionDegradesToLinearReplay(t *testing.T) {
+	require.Equal(t, uint16(3), wasmsnapshot.SnapshotFormatVersion,
+		"this test pins the refusal of the version before the current one")
+	for _, stale := range []string{wasmsnapshot.NamespaceIndex, wasmsnapshot.NamespacePages} {
+		t.Run(stale, func(t *testing.T) {
+			ctDir := boundarylog.BuildComputeBalanceRecording(t, t.TempDir(), callArgs)
+			work := t.TempDir()
+			linear := func(dir string) string {
+				h := newHarness(t, ctDir)
+				w := tracewriter.NewCtfsTraceWriter()
+				// Replay checks every exported return value against the
+				// recording, so NoError is "the replay gave the right result".
+				_, err := boundarylog.Replay(h.ctx, boundarylog.Options{
+					Runtime: h.rt, Compiled: h.compiled, Recording: h.rec,
+					ModuleConfig: wazero.NewModuleConfig().WithStartFunctions(), Recorder: w,
+				})
+				require.NoError(t, err)
+				return produce(t, w, dir)
+			}
+			container := linear(work)
+
+			// Stamp version 2 into the one record under test. For the index
+			// case the set is shaped as a version-2 writer left it, with no
+			// `snapseg.dat`; for the page-store case the index is current,
+			// so the sidecar is the only thing that can refuse it.
+			streams := derivedStreams(t, ctDir)
+			if stale == wasmsnapshot.NamespaceIndex {
+				delete(streams, wasmsnapshot.NamespaceSegments)
+			}
+			raw := streams[stale]
+			at := 4 // the `SNPI` header's version field
+			if stale == wasmsnapshot.NamespacePages {
+				sidecar := bytes.Index(raw, []byte("SNPV"))
+				require.True(t, sidecar > 0, "snappages.ns carries no SNPV record")
+				at = sidecar + 4
+			}
+			require.Equal(t, wasmsnapshot.SnapshotFormatVersion, binary.LittleEndian.Uint16(raw[at:]))
+			binary.LittleEndian.PutUint16(raw[at:], 2)
+			require.NoError(t, ctfsffi.Append(container, streams))
+
+			set, diag, err := wasmsnapshot.Load(container, false)
+			require.NoError(t, err)
+			require.Nil(t, set)
+			require.True(t, bytes.Contains([]byte(diag), []byte("is version 2")),
+				"the diagnostic must name the stale version; got %q", diag)
+			require.True(t, bytes.Contains([]byte(diag), []byte("linear replay")),
+				"the diagnostic must say what happens instead; got %q", diag)
+
+			again := linear(filepath.Join(work, "again"))
+			compareContainers(t, again, container,
+				"linear replay of a plain container", "linear replay of the version-2 container")
+		})
+	}
 }
 
 // TestSnapshotRestoreReproducesTheLinearStateExactly is the sensitivity floor

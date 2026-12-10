@@ -20,12 +20,20 @@ import (
 // Revisions:
 //
 //   - 1: memory, globals and tables.
-//   - 2: each `snaptab.dat` slice also carries one dropped bit per data and
-//     element segment (see `encodeTables`). A version-1 snapshot is refused
-//     by this gate rather than read as "nothing was dropped": that reading
-//     is wrong for any module that ran `data.drop` or `elem.drop`, and the
-//     linear replay the gate falls back to is right for every module.
-const SnapshotFormatVersion uint16 = 2
+//   - 2: drop state for every data and element segment, appended to each
+//     `snaptab.dat` slice. Superseded by 3 and no longer read.
+//   - 3: drop state for passive segments only, in its own `snapseg.dat`
+//     stream located by its own `snapshot.idx` offset; `snaptab.dat` holds
+//     tables only again.
+//
+// Every revision before this one is refused by this gate rather than read as
+// the current layout. A version-2 `snaptab.dat` slice has trailing bitmaps a
+// version-3 reader would reject as corrupt, and a version-1 snapshot cannot
+// say what was dropped at all; for both, the linear replay the gate falls
+// back to is right for every module. The same constant versions the
+// `snappages.ns` sidecar (`pagecas.go`), so a page store written alongside a
+// superseded index is refused with it.
+const SnapshotFormatVersion uint16 = 3
 
 // CASFormat is the CAS spec §4 algorithm identifier, carried in `snapshot.idx` so a
 // future hash-family transition is detectable rather than silent.
@@ -50,7 +58,7 @@ const CASFormat = "page-xxh3-128"
 // descriptive names below. The ceiling still binds and there is no room to
 // spell any of them out further: `snapshot.idx`, `snapshot.lay`,
 // `snapshot.mem`, `snappages.ns` and `snapglob.dat` are twelve exactly, and
-// `snaptab.dat` is eleven.
+// `snaptab.dat` and `snapseg.dat` are eleven.
 //
 // The rename needed no migration path. No container carrying the old names had
 // ever been written outside a test's temp dir — the fixtures that exercise
@@ -69,9 +77,11 @@ const (
 	NamespacePages = "snappages.ns"
 	// NamespaceGlobals carries global values per snapshot.
 	NamespaceGlobals = "snapglob.dat"
-	// NamespaceTables carries table contents per snapshot, followed by which
-	// passive data and element segments have been dropped.
+	// NamespaceTables carries table contents per snapshot.
 	NamespaceTables = "snaptab.dat"
+	// NamespaceSegments carries, per snapshot, which passive data and element
+	// segments have been dropped (see encodeSegments).
+	NamespaceSegments = "snapseg.dat"
 )
 
 // NamespaceNames lists every stream this package writes, in a stable order.
@@ -80,7 +90,7 @@ const (
 func NamespaceNames() []string {
 	return []string{
 		NamespaceIndex, NamespaceLayout, NamespaceInlineMem,
-		NamespacePages, NamespaceGlobals, NamespaceTables,
+		NamespacePages, NamespaceGlobals, NamespaceTables, NamespaceSegments,
 	}
 }
 
@@ -126,7 +136,7 @@ var indexMagic = [4]byte{'S', 'N', 'P', 'I'}
 
 const (
 	indexHeaderSize = 32
-	indexRecordSize = 72
+	indexRecordSize = 88
 )
 
 // Record flags.
@@ -155,6 +165,8 @@ type IndexRecord struct {
 	GlobLength    uint64
 	TabOffset     uint64
 	TabLength     uint64
+	SegOffset     uint64
+	SegLength     uint64
 }
 
 // HasSnapshot reports whether this point carries snapshot data.
@@ -184,6 +196,8 @@ func encodeIndex(records []IndexRecord) []byte {
 		binary.LittleEndian.PutUint64(b[48:], r.GlobLength)
 		binary.LittleEndian.PutUint64(b[56:], r.TabOffset)
 		binary.LittleEndian.PutUint64(b[64:], r.TabLength)
+		binary.LittleEndian.PutUint64(b[72:], r.SegOffset)
+		binary.LittleEndian.PutUint64(b[80:], r.SegLength)
 	}
 	return out
 }
@@ -231,6 +245,8 @@ func decodeIndex(raw []byte) ([]IndexRecord, error) {
 			GlobLength:    binary.LittleEndian.Uint64(b[48:]),
 			TabOffset:     binary.LittleEndian.Uint64(b[56:]),
 			TabLength:     binary.LittleEndian.Uint64(b[64:]),
+			SegOffset:     binary.LittleEndian.Uint64(b[72:]),
+			SegLength:     binary.LittleEndian.Uint64(b[80:]),
 		}
 	}
 	return out, nil
@@ -461,22 +477,7 @@ func decodeGlobals(raw []byte) ([]GlobalValue, error) {
 	return out, nil
 }
 
-// encodeTables renders one snapshot's `snaptab.dat` slice: the tables, then
-// the segment drop state.
-//
-//	[table_count u32]
-//	table_count × [ref_type u8][reserved 3][element_count u32][element i32 …]
-//	[data_count u32][elem_count u32]
-//	[data bitmap: ceil(data_count/8) bytes][elem bitmap: ceil(elem_count/8) bytes]
-//
-// Bit i of a bitmap (byte i/8, least significant bit first) is set when
-// segment i is dropped; the unused high bits of each bitmap's last byte are
-// zero, and the decoder holds them to that. The drop state rides in this
-// stream rather than in a seventh namespace so that a reader which does not
-// know about it cannot skip it: it changes the slice layout, which is why it
-// came with a `SnapshotFormatVersion` bump, and an older reader therefore
-// falls back to linear replay instead of restoring dropped segments as live.
-func encodeTables(ts []TableValue, droppedData, droppedElems []bool) []byte {
+func encodeTables(ts []TableValue) []byte {
 	out := make([]byte, 4)
 	binary.LittleEndian.PutUint32(out, uint32(len(ts)))
 	var scratch [4]byte
@@ -489,34 +490,28 @@ func encodeTables(ts []TableValue, droppedData, droppedElems []bool) []byte {
 			out = append(out, scratch[:]...)
 		}
 	}
-	binary.LittleEndian.PutUint32(scratch[:], uint32(len(droppedData)))
-	out = append(out, scratch[:]...)
-	binary.LittleEndian.PutUint32(scratch[:], uint32(len(droppedElems)))
-	out = append(out, scratch[:]...)
-	out = appendBitmap(out, droppedData)
-	return appendBitmap(out, droppedElems)
+	return out
 }
 
-// decodeTables reads back one `snaptab.dat` slice written by encodeTables.
-func decodeTables(raw []byte) (tables []TableValue, droppedData, droppedElems []bool, err error) {
+func decodeTables(raw []byte) ([]TableValue, error) {
 	if len(raw) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil
 	}
 	if len(raw) < 4 {
-		return nil, nil, nil, fmt.Errorf("wasmsnapshot: %s slice is %d bytes", NamespaceTables, len(raw))
+		return nil, fmt.Errorf("wasmsnapshot: %s slice is %d bytes", NamespaceTables, len(raw))
 	}
 	n := int(binary.LittleEndian.Uint32(raw))
 	at := 4
-	tables = make([]TableValue, 0, n)
+	out := make([]TableValue, 0, n)
 	for i := 0; i < n; i++ {
 		if at+8 > len(raw) {
-			return nil, nil, nil, fmt.Errorf("wasmsnapshot: %s slice is truncated at table %d", NamespaceTables, i)
+			return nil, fmt.Errorf("wasmsnapshot: %s slice is truncated at table %d", NamespaceTables, i)
 		}
 		t := TableValue{RefType: raw[at]}
 		count := int(binary.LittleEndian.Uint32(raw[at+4:]))
 		at += 8
 		if count < 0 || at+count*4 > len(raw) {
-			return nil, nil, nil, fmt.Errorf(
+			return nil, fmt.Errorf(
 				"wasmsnapshot: %s table %d declares %d element(s) but the slice is %d bytes",
 				NamespaceTables, i, count, len(raw))
 		}
@@ -525,27 +520,73 @@ func decodeTables(raw []byte) (tables []TableValue, droppedData, droppedElems []
 			t.Elements[j] = int32(binary.LittleEndian.Uint32(raw[at:]))
 			at += 4
 		}
-		tables = append(tables, t)
-	}
-
-	if at+8 > len(raw) {
-		return nil, nil, nil, fmt.Errorf(
-			"wasmsnapshot: %s slice ends before its segment counts", NamespaceTables)
-	}
-	dataCount := int(binary.LittleEndian.Uint32(raw[at:]))
-	elemCount := int(binary.LittleEndian.Uint32(raw[at+4:]))
-	at += 8
-	if droppedData, at, err = readBitmap(raw, at, dataCount, "data"); err != nil {
-		return nil, nil, nil, err
-	}
-	if droppedElems, at, err = readBitmap(raw, at, elemCount, "element"); err != nil {
-		return nil, nil, nil, err
+		out = append(out, t)
 	}
 	if at != len(raw) {
-		return nil, nil, nil, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"wasmsnapshot: %s slice has %d trailing byte(s)", NamespaceTables, len(raw)-at)
 	}
-	return tables, droppedData, droppedElems, nil
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// `snapseg.dat`
+// ---------------------------------------------------------------------------
+
+// segmentHeaderSize is the two passive-segment counts that open a
+// `snapseg.dat` slice.
+const segmentHeaderSize = 8
+
+// encodeSegments renders one snapshot's `snapseg.dat` slice: which passive
+// data and element segments the module had dropped.
+//
+//	[passive_data_count u32][passive_elem_count u32]
+//	[bitmap: ceil((passive_data_count + passive_elem_count) / 8) bytes]
+//
+// The bitmap is one bit sequence, least significant bit of each byte first:
+// bit i for i < passive_data_count is the i-th passive data segment in module
+// order, and the bits after it are the passive element segments in module
+// order. A bit is set when that segment is dropped. The padding bits that
+// complete the last byte are zero, and the decoder holds them to that.
+//
+// Only passive segments are listed because they are the only ones whose drop
+// state a module can observe changing: the WebAssembly spec drops active and
+// declarative segments at instantiation, so every instance of a module agrees
+// on them. The counts are carried so a slice can be decoded, and checked
+// against a module, without the module in hand.
+func encodeSegments(droppedData, droppedElems []bool) []byte {
+	out := make([]byte, segmentHeaderSize, segmentHeaderSize+bitmapBytes(len(droppedData)+len(droppedElems)))
+	binary.LittleEndian.PutUint32(out[0:], uint32(len(droppedData)))
+	binary.LittleEndian.PutUint32(out[4:], uint32(len(droppedElems)))
+	bits := make([]bool, 0, len(droppedData)+len(droppedElems))
+	bits = append(append(bits, droppedData...), droppedElems...)
+	return appendBitmap(out, bits)
+}
+
+// decodeSegments reads back one `snapseg.dat` slice written by encodeSegments.
+func decodeSegments(raw []byte) (droppedData, droppedElems []bool, err error) {
+	if len(raw) < segmentHeaderSize {
+		return nil, nil, fmt.Errorf(
+			"wasmsnapshot: %s slice is %d bytes, too short for its segment counts",
+			NamespaceSegments, len(raw))
+	}
+	// Widen before adding: two u32 counts near the top of the range must not
+	// wrap into a small, plausible-looking total.
+	nd := uint64(binary.LittleEndian.Uint32(raw[0:]))
+	ne := uint64(binary.LittleEndian.Uint32(raw[4:]))
+	if want := uint64(segmentHeaderSize) + (nd+ne+7)/8; want != uint64(len(raw)) {
+		// Checked before anything is allocated, so a hostile count cannot
+		// size an allocation: the slice must already hold every bit.
+		return nil, nil, fmt.Errorf(
+			"wasmsnapshot: %s slice declares %d passive data and %d passive element "+
+				"segment(s), which take %d bytes, but is %d bytes",
+			NamespaceSegments, nd, ne, want, len(raw))
+	}
+	bits, err := readBitmap(raw[segmentHeaderSize:], int(nd+ne))
+	if err != nil {
+		return nil, nil, err
+	}
+	return bits[:nd:nd], bits[nd:], nil
 }
 
 // bitmapBytes is the size of a bitmap of n bits.
@@ -562,28 +603,21 @@ func appendBitmap(out []byte, bits []bool) []byte {
 	return append(out, bm...)
 }
 
-// readBitmap reads n bits written by appendBitmap at raw[at:], returning the
-// offset just past them. `what` names the segment kind for a diagnostic.
-func readBitmap(raw []byte, at, n int, what string) ([]bool, int, error) {
-	size := bitmapBytes(n)
-	if n < 0 || at+size > len(raw) {
-		return nil, at, fmt.Errorf(
-			"wasmsnapshot: %s slice declares %d %s segment(s) but is %d bytes",
-			NamespaceTables, n, what, len(raw))
-	}
-	bm := raw[at : at+size]
-	if n%8 != 0 && bm[size-1]>>(n%8) != 0 {
+// readBitmap reads n bits written by appendBitmap; bm must be exactly
+// bitmapBytes(n) long.
+func readBitmap(bm []byte, n int) ([]bool, error) {
+	if n%8 != 0 && bm[len(bm)-1]>>(n%8) != 0 {
 		// A set bit past the last segment is not a drop of anything; it is a
 		// stream that does not say what it claims to.
-		return nil, at, fmt.Errorf(
-			"wasmsnapshot: %s slice's %s segment bitmap has bits set past segment %d",
-			NamespaceTables, what, n-1)
+		return nil, fmt.Errorf(
+			"wasmsnapshot: %s slice's segment bitmap has bits set past segment %d",
+			NamespaceSegments, n-1)
 	}
 	bits := make([]bool, n)
 	for i := range bits {
 		bits[i] = bm[i/8]&(1<<(i%8)) != 0
 	}
-	return bits, at + size, nil
+	return bits, nil
 }
 
 // refTypeName renders a table's reference type for a diagnostic.

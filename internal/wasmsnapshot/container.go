@@ -8,7 +8,7 @@ import (
 	"github.com/tetratelabs/wazero/internal/ctfsffi"
 )
 
-// Builder accumulates snapshots and serialises them into the six `snap*`
+// Builder accumulates snapshots and serialises them into the seven `snap*`
 // streams of snapshot spec §6.
 //
 // It is used only by the derivation path, which is gated behind the
@@ -26,6 +26,7 @@ type Builder struct {
 	mem     []byte
 	glob    []byte
 	tab     []byte
+	seg     []byte
 
 	// bySeq maps a quiescent point ordinal to its index in `records`, so a
 	// snapshot can be attached to the point it belongs to.
@@ -111,7 +112,7 @@ func (b *Builder) PointCount() int { return len(b.points) }
 // This is the quantity the slice-size policy of snapshot spec §7 is driven by;
 // see `SlicePolicy.TargetBytes` for exactly what it does and does not include.
 func (b *Builder) PayloadBytes() int64 {
-	return int64(len(b.lay)+len(b.mem)+len(b.glob)+len(b.tab)) +
+	return int64(len(b.lay)+len(b.mem)+len(b.glob)+len(b.tab)+len(b.seg)) +
 		b.tiers.PerTrace.Bytes()
 }
 
@@ -143,16 +144,19 @@ func (b *Builder) Add(s *Snapshot) error {
 
 	layBytes := encodeRegions(regions)
 	globBytes := encodeGlobals(s.Globals)
-	tabBytes := encodeTables(s.Tables, s.DroppedData, s.DroppedElements)
+	tabBytes := encodeTables(s.Tables)
+	segBytes := encodeSegments(s.DroppedData, s.DroppedElements)
 
 	b.records[i].Flags |= flagHasSnapshot
 	b.records[i].MemoryBytes = s.MemoryBytes
 	b.records[i].LayOffset, b.records[i].LayLength = uint64(len(b.lay)), uint64(len(layBytes))
 	b.records[i].GlobOffset, b.records[i].GlobLength = uint64(len(b.glob)), uint64(len(globBytes))
 	b.records[i].TabOffset, b.records[i].TabLength = uint64(len(b.tab)), uint64(len(tabBytes))
+	b.records[i].SegOffset, b.records[i].SegLength = uint64(len(b.seg)), uint64(len(segBytes))
 	b.lay = append(b.lay, layBytes...)
 	b.glob = append(b.glob, globBytes...)
 	b.tab = append(b.tab, tabBytes...)
+	b.seg = append(b.seg, segBytes...)
 	return nil
 }
 
@@ -183,7 +187,7 @@ func (b *Builder) SnapshotCount() int {
 	return n
 }
 
-// Streams renders the six `snap*` namespace images.
+// Streams renders the seven `snap*` namespace images.
 func (b *Builder) Streams() map[string][]byte {
 	return map[string][]byte{
 		NamespaceIndex:     encodeIndex(b.records),
@@ -192,6 +196,7 @@ func (b *Builder) Streams() map[string][]byte {
 		NamespacePages:     encodePageStore(b.tiers.PerTrace),
 		NamespaceGlobals:   b.glob,
 		NamespaceTables:    b.tab,
+		NamespaceSegments:  b.seg,
 	}
 }
 
@@ -223,6 +228,7 @@ type Set struct {
 	mem     []byte
 	glob    []byte
 	tab     []byte
+	seg     []byte
 	tiers   *Tiers
 }
 
@@ -253,8 +259,29 @@ func Load(containerPath string, useSystemCache bool) (*Set, string, error) {
 			containerPath, NamespaceIndex), nil
 	}
 
-	raw := map[string][]byte{}
+	// The index's version is read before the sibling streams are demanded.
+	// The set of streams is itself part of a revision — `snapseg.dat` arrived
+	// in version 3 — so a container from an earlier revision lacks a stream
+	// this build expects, and must be reported as the version it is rather
+	// than as an incomplete set of the current one.
+	idxRaw, err := c.ReadFile(NamespaceIndex)
+	if err != nil {
+		return nil, "", err
+	}
+	records, err := decodeIndex(idxRaw)
+	if err != nil {
+		var uv *UnsupportedVersionError
+		if errors.As(err, &uv) {
+			return nil, uv.Error(), nil
+		}
+		return nil, "", err
+	}
+
+	raw := map[string][]byte{NamespaceIndex: idxRaw}
 	for _, name := range NamespaceNames() {
+		if name == NamespaceIndex {
+			continue
+		}
 		if !c.Has(name) {
 			// `snapshot.idx` is present but a sibling is not. Treat this the same
 			// way as an unknown version: seeking is unavailable, the recording
@@ -271,14 +298,6 @@ func Load(containerPath string, useSystemCache bool) (*Set, string, error) {
 		raw[name] = b
 	}
 
-	records, err := decodeIndex(raw[NamespaceIndex])
-	if err != nil {
-		var uv *UnsupportedVersionError
-		if errors.As(err, &uv) {
-			return nil, uv.Error(), nil
-		}
-		return nil, "", err
-	}
 	pages, err := decodePageStore(raw[NamespacePages])
 	if err != nil {
 		var uv *UnsupportedVersionError
@@ -294,6 +313,7 @@ func Load(containerPath string, useSystemCache bool) (*Set, string, error) {
 		mem:     raw[NamespaceInlineMem],
 		glob:    raw[NamespaceGlobals],
 		tab:     raw[NamespaceTables],
+		seg:     raw[NamespaceSegments],
 		tiers:   &Tiers{PerTrace: pages},
 	}
 	if useSystemCache {
@@ -381,7 +401,15 @@ func (s *Set) Snapshot(r IndexRecord) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	tables, droppedData, droppedElems, err := decodeTables(tabRaw)
+	tables, err := decodeTables(tabRaw)
+	if err != nil {
+		return nil, err
+	}
+	segRaw, err := sliceOf(s.seg, r.SegOffset, r.SegLength, NamespaceSegments)
+	if err != nil {
+		return nil, err
+	}
+	droppedData, droppedElems, err := decodeSegments(segRaw)
 	if err != nil {
 		return nil, err
 	}

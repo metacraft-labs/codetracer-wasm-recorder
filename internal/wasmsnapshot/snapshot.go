@@ -69,19 +69,20 @@ type Snapshot struct {
 	Globals []GlobalValue
 	// Tables are the module's tables in index order.
 	Tables []TableValue
-	// DroppedData has one entry per data segment, in index order: true when
-	// the module instance no longer holds the segment, so `memory.init` on it
-	// traps for any non-zero length.
+	// DroppedData has one entry per **passive** data segment, in module
+	// order: true when the module instance no longer holds the segment, so
+	// `memory.init` on it traps for any non-zero length.
 	DroppedData []bool
-	// DroppedElements has one entry per element segment, in index order: true
-	// when the module instance no longer holds the segment, so `table.init`
-	// on it traps for any non-zero length.
+	// DroppedElements has one entry per **passive** element segment, in
+	// module order: true when the module instance no longer holds the
+	// segment, so `table.init` on it traps for any non-zero length.
 	//
-	// It records the engine's state, not only explicit `elem.drop`s: the
-	// WebAssembly spec drops active and declarative element segments at
-	// instantiation, and wazero holds no instance for them (nor for a passive
-	// `externref` segment), so those read as dropped from the first snapshot
-	// on. Restoring them as dropped is a no-op on a fresh instance.
+	// Active and declarative segments are not listed, for either kind: the
+	// WebAssembly spec drops them at instantiation, so their state is the same
+	// in every instance of the module and a snapshot has nothing to say about
+	// it. A passive `externref` element segment reads as dropped from the
+	// first snapshot on, because wazero holds no instance for one; restoring
+	// it as dropped is a no-op on a fresh instance.
 	DroppedElements []bool
 }
 
@@ -153,7 +154,9 @@ func Capture(mod api.Module, point int) (*Snapshot, error) {
 		s.Tables = append(s.Tables, tv)
 	}
 
-	s.DroppedData, s.DroppedElements = captureSegmentDrops(mi)
+	if s.DroppedData, s.DroppedElements, err = captureSegmentDrops(mi); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -167,16 +170,64 @@ func Capture(mod api.Module, point int) (*Snapshot, error) {
 // that can still be initialised from — a zero-length passive segment is an
 // empty, non-nil slice. So "the instance is nil" is exactly "the segment is
 // gone", and no instruction tracking is needed.
-func captureSegmentDrops(mi *wasm.ModuleInstance) (data, elems []bool) {
-	data = make([]bool, len(mi.DataInstances))
-	for i, d := range mi.DataInstances {
-		data[i] = d == nil
+func captureSegmentDrops(mi *wasm.ModuleInstance) (data, elems []bool, err error) {
+	ps, err := passiveSegmentsOf(mi)
+	if err != nil {
+		return nil, nil, err
 	}
-	elems = make([]bool, len(mi.ElementInstances))
-	for i, e := range mi.ElementInstances {
-		elems[i] = e == nil
+	data = make([]bool, len(ps.data))
+	for i, idx := range ps.data {
+		data[i] = mi.DataInstances[idx] == nil
 	}
-	return data, elems
+	elems = make([]bool, len(ps.elems))
+	for i, idx := range ps.elems {
+		elems[i] = mi.ElementInstances[idx] == nil
+	}
+	return data, elems, nil
+}
+
+// passiveSegments lists the module indices of a module's passive data and
+// element segments, in module order. Entry i of `Snapshot.DroppedData` is the
+// data segment at index data[i], and likewise for elements.
+type passiveSegments struct {
+	data, elems []int
+}
+
+// passiveSegmentsOf reads which segments are passive from the module's
+// decoded source. The instance alone cannot say: wazero stores a nil instance
+// for an active element segment exactly as it does for a dropped one.
+func passiveSegmentsOf(mi *wasm.ModuleInstance) (passiveSegments, error) {
+	var ps passiveSegments
+	if mi.Source == nil {
+		if len(mi.DataInstances) != 0 || len(mi.ElementInstances) != 0 {
+			return ps, fmt.Errorf(
+				"wasmsnapshot: module %q has %d data and %d element segment(s) but no "+
+					"decoded source to say which are passive", mi.Name(),
+				len(mi.DataInstances), len(mi.ElementInstances))
+		}
+		return ps, nil
+	}
+	if len(mi.Source.DataSection) != len(mi.DataInstances) ||
+		len(mi.Source.ElementSection) != len(mi.ElementInstances) {
+		// Instantiation sizes both instance vectors from these sections, so
+		// a disagreement means the instance is not what this package assumes.
+		return ps, fmt.Errorf(
+			"wasmsnapshot: module %q declares %d data and %d element segment(s) but "+
+				"its instance holds %d and %d", mi.Name(),
+			len(mi.Source.DataSection), len(mi.Source.ElementSection),
+			len(mi.DataInstances), len(mi.ElementInstances))
+	}
+	for i := range mi.Source.DataSection {
+		if mi.Source.DataSection[i].IsPassive() {
+			ps.data = append(ps.data, i)
+		}
+	}
+	for i := range mi.Source.ElementSection {
+		if mi.Source.ElementSection[i].Mode == wasm.ElementModePassive {
+			ps.elems = append(ps.elems, i)
+		}
+	}
+	return ps, nil
 }
 
 // captureTable converts a table's engine references back into function
@@ -237,6 +288,13 @@ func captureTable(mi *wasm.ModuleInstance, idx int, tbl *wasm.TableInstance) (Ta
 // rather than a replay that diverges later for no visible reason.
 func (s *Snapshot) Restore(mod api.Module) error {
 	mi, err := moduleInstance(mod)
+	if err != nil {
+		return err
+	}
+	// The segment checks run before anything is written, so a snapshot that
+	// cannot be restored into this module is refused with the module as it
+	// was. The drops themselves are applied last.
+	drops, err := s.planSegmentDrops(mi)
 	if err != nil {
 		return err
 	}
@@ -315,56 +373,71 @@ func (s *Snapshot) Restore(mod api.Module) error {
 			tbl.References[j] = mi.Engine.FunctionInstanceReference(uint32(fi))
 		}
 	}
-	return s.restoreSegmentDrops(mi)
+	drops.apply(mi)
+	return nil
 }
 
-// restoreSegmentDrops drops, in a freshly instantiated module, every segment
-// the snapshot records as dropped.
+// planSegmentDrops works out which segments Restore must drop, and refuses a
+// snapshot that does not fit the module. It writes nothing.
 //
 // A drop cannot be undone, so the reverse case — a segment live in the
 // snapshot but already gone from the module — is refused rather than ignored:
 // it means the module was not freshly instantiated, or came from a different
 // build, and either way the restored module would trap where the original did
-// not. Both directions are checked before anything is dropped, so a refusal
-// leaves the segments as they were.
-func (s *Snapshot) restoreSegmentDrops(mi *wasm.ModuleInstance) error {
-	if len(s.DroppedData) != len(mi.DataInstances) {
-		return fmt.Errorf(
-			"wasmsnapshot: the snapshot has %d data segment(s) but module %q has %d; "+
-				"the snapshot was taken from a different build",
-			len(s.DroppedData), mi.Name(), len(mi.DataInstances))
+// not.
+func (s *Snapshot) planSegmentDrops(mi *wasm.ModuleInstance) (passiveSegments, error) {
+	ps, err := passiveSegmentsOf(mi)
+	if err != nil {
+		return ps, err
 	}
-	if len(s.DroppedElements) != len(mi.ElementInstances) {
-		return fmt.Errorf(
-			"wasmsnapshot: the snapshot has %d element segment(s) but module %q has %d; "+
-				"the snapshot was taken from a different build",
-			len(s.DroppedElements), mi.Name(), len(mi.ElementInstances))
+	if len(s.DroppedData) != len(ps.data) {
+		return ps, fmt.Errorf(
+			"wasmsnapshot: the snapshot has %d data segment(s) but module %q has %d "+
+				"(counting passive segments, the only ones a snapshot records); the "+
+				"snapshot was taken from a different build",
+			len(s.DroppedData), mi.Name(), len(ps.data))
 	}
+	if len(s.DroppedElements) != len(ps.elems) {
+		return ps, fmt.Errorf(
+			"wasmsnapshot: the snapshot has %d element segment(s) but module %q has %d "+
+				"(counting passive segments, the only ones a snapshot records); the "+
+				"snapshot was taken from a different build",
+			len(s.DroppedElements), mi.Name(), len(ps.elems))
+	}
+	var drops passiveSegments
 	for i, dropped := range s.DroppedData {
-		if !dropped && mi.DataInstances[i] == nil {
-			return fmt.Errorf(
+		idx := ps.data[i]
+		switch {
+		case dropped:
+			drops.data = append(drops.data, idx)
+		case mi.DataInstances[idx] == nil:
+			return ps, fmt.Errorf(
 				"wasmsnapshot: data segment %d is live in the snapshot but already "+
 					"dropped in module %q; a dropped segment cannot be restored, so the "+
-					"module must be freshly instantiated from the same build", i, mi.Name())
+					"module must be freshly instantiated from the same build", idx, mi.Name())
 		}
 	}
 	for i, dropped := range s.DroppedElements {
-		if !dropped && mi.ElementInstances[i] == nil {
-			return fmt.Errorf(
+		idx := ps.elems[i]
+		switch {
+		case dropped:
+			drops.elems = append(drops.elems, idx)
+		case mi.ElementInstances[idx] == nil:
+			return ps, fmt.Errorf(
 				"wasmsnapshot: element segment %d is live in the snapshot but already "+
 					"dropped in module %q; a dropped segment cannot be restored, so the "+
-					"module must be freshly instantiated from the same build", i, mi.Name())
+					"module must be freshly instantiated from the same build", idx, mi.Name())
 		}
 	}
-	for i, dropped := range s.DroppedData {
-		if dropped {
-			mi.DataInstances[i] = nil
-		}
+	return drops, nil
+}
+
+// apply drops the planned segments, exactly as `data.drop` / `elem.drop` do.
+func (p passiveSegments) apply(mi *wasm.ModuleInstance) {
+	for _, idx := range p.data {
+		mi.DataInstances[idx] = nil
 	}
-	for i, dropped := range s.DroppedElements {
-		if dropped {
-			mi.ElementInstances[i] = nil
-		}
+	for _, idx := range p.elems {
+		mi.ElementInstances[idx] = nil
 	}
-	return nil
 }

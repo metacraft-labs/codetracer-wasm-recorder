@@ -338,20 +338,24 @@ Four things are load-bearing:
 * **Quiescent points only.** A snapshot may be taken only between exported
   calls, where the WASM stack is empty and linear memory + globals + tables
   + which passive data/element segments have been dropped *are* the whole
-  state (spec §3 names the first three; the fourth is what `data.drop` /
-  `elem.drop` change, and leaving it out restored dropped segments as live).
+  state (the fourth is what `data.drop` / `elem.drop` change, and leaving it
+  out restored dropped segments as live).
   That is what makes a snapshot resumable by
   any engine and lets `internal/wasmsnapshot/quiescent.go` enumerate legal
   snapshot points from the boundary log alone, without replaying.
   `boundarylog.Options.AtQuiescentPoint` is the only supported capture site.
-  The drop bits ride at the end of each `snaptab.dat` slice, which is why
-  `SnapshotFormatVersion` is 2: a version-1 snapshot cannot say what was
-  dropped, so it falls back to linear replay rather than being restored.
-  `internal/wasmsnapshot/segment_drop_test.go` is the pin.
+  The drop bits live in their own `snapseg.dat` stream — one bit per
+  *passive* segment, data then elements, located by the index record's own
+  offset (`encodeSegments` documents the bytes, `TestSnapsegLayoutIsPinned`
+  pins them). `SnapshotFormatVersion` is 3: versions 1 (no drop state) and 2
+  (drop state for every segment, inside `snaptab.dat`) are both refused by
+  the version gate, index and `snappages.ns` sidecar alike, so they fall back
+  to linear replay rather than being misread.
+  `internal/wasmsnapshot/segment_drop_test.go` is the behavioural pin.
 * **Snapshots are derived data.** They are reconstructible from
   `(module + boundary log)` and may be discarded and re-derived at a different
   density (`--snapshot-every`) without re-recording.
-* **They live inside the `.ct`.** The six `snap*` namespaces are appended to
+* **They live inside the `.ct`.** The seven `snap*` namespaces are appended to
   the container by `internal/ctfsffi`, never written beside it. A `.ct` without
   them is a complete, valid recording.
 * **An unrecognised snapshot version disables seeking and nothing else.** This
@@ -404,14 +408,15 @@ through `ct-print`, an independent CTFS implementation).
 
 #### Format notes worth knowing before you touch this
 
-* **Every namespace name is at most twelve characters, and five of the six are
-  twelve exactly.** Base40 packs exactly twelve characters into the u64
+* **Every namespace name is at most twelve characters, and five of the seven
+  are twelve exactly.** Base40 packs exactly twelve characters into the u64
   `FileEntry.Name`. The ceiling has already bitten once: an early revision of
   snapshot spec §6 mirrored MCR's twelve-character `cp.entry.lay` as
   `wcp.entry.lay`, which is thirteen and cannot be encoded at all. M56 renamed
   the whole `wcp` family to the descriptive `snapshot.idx` / `snapshot.lay` /
-  `snapshot.mem` / `snappages.ns` / `snapglob.dat` / `snaptab.dat`; there is no
-  room left to spell any of them out further.
+  `snapshot.mem` / `snappages.ns` / `snapglob.dat` / `snaptab.dat` (later
+  joined by `snapseg.dat`); there is no room left to spell any of them out
+  further.
 * **The Nim CTFS writer never applies the small-file optimisation.** Every
   internal file it writes, including 3-byte ones, gets a mapping block. The
   two conventions are indistinguishable from the bytes, so `internal/ctfs`

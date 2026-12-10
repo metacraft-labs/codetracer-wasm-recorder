@@ -2,6 +2,7 @@ package wasmsnapshot
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
@@ -372,7 +373,7 @@ func TestGlobalAndTableStreamsRoundTrip(t *testing.T) {
 		{RefType: 0x70, Elements: []int32{0, NullElement, 3}},
 		{RefType: 0x70, Elements: nil},
 	}
-	tback, _, _, err := decodeTables(encodeTables(ts, nil, nil))
+	tback, err := decodeTables(encodeTables(ts))
 	if err != nil {
 		t.Fatalf("decodeTables: %v", err)
 	}
@@ -384,19 +385,19 @@ func TestGlobalAndTableStreamsRoundTrip(t *testing.T) {
 	}
 }
 
-// TestSegmentDropStateRoundTrips holds the `snaptab.dat` drop bitmaps to
-// their layout: every bit lands on its own segment (counts that are, and are
-// not, a multiple of eight, so the last byte's padding is exercised), the
-// tables before them are unaffected, and a slice that is short, or that sets a
-// bit past its last segment, is reported rather than misread.
+// TestSegmentDropStateRoundTrips holds the `snapseg.dat` slice to its
+// encoder: every bit lands on its own segment (counts that are, and are not, a
+// multiple of eight, and data bits that run into the element bits mid-byte),
+// and a slice that is short, long, or sets a bit past its last segment is
+// reported rather than misread.
 func TestSegmentDropStateRoundTrips(t *testing.T) {
-	ts := []TableValue{{RefType: 0x70, Elements: []int32{2, NullElement}}}
 	for _, tc := range []struct {
 		name        string
 		data, elems []bool
 	}{
 		{"no segments", []bool{}, []bool{}},
 		{"one dropped data segment", []bool{true}, []bool{}},
+		{"one dropped element segment", []bool{}, []bool{true}},
 		{
 			"exactly a byte",
 			[]bool{false, true, false, false, true, true, false, true},
@@ -409,13 +410,10 @@ func TestSegmentDropStateRoundTrips(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := encodeTables(ts, tc.data, tc.elems)
-			tback, data, elems, err := decodeTables(raw)
+			raw := encodeSegments(tc.data, tc.elems)
+			data, elems, err := decodeSegments(raw)
 			if err != nil {
-				t.Fatalf("decodeTables: %v", err)
-			}
-			if fmt.Sprint(tback) != fmt.Sprint(ts) {
-				t.Errorf("tables: got %v, want %v", tback, ts)
+				t.Fatalf("decodeSegments: %v", err)
 			}
 			if fmt.Sprint(data) != fmt.Sprint(tc.data) {
 				t.Errorf("dropped data: got %v, want %v", data, tc.data)
@@ -423,22 +421,99 @@ func TestSegmentDropStateRoundTrips(t *testing.T) {
 			if fmt.Sprint(elems) != fmt.Sprint(tc.elems) {
 				t.Errorf("dropped elements: got %v, want %v", elems, tc.elems)
 			}
-			for cut := 1; cut < len(raw)-4; cut++ {
-				// Every strict prefix that still holds the table count is
-				// structurally short; none may decode.
-				if _, _, _, err := decodeTables(raw[:len(raw)-cut]); err == nil {
+			for cut := 1; cut <= len(raw); cut++ {
+				if _, _, err := decodeSegments(raw[:len(raw)-cut]); err == nil {
 					t.Errorf("a slice %d byte(s) short decoded without error", cut)
 				}
+			}
+			if _, _, err := decodeSegments(append(raw, 0)); err == nil {
+				t.Error("a slice with a trailing byte decoded without error")
 			}
 		})
 	}
 
 	// Three data segments, so bits 3..7 of the bitmap byte are padding.
-	raw := encodeTables(nil, []bool{false, false, false}, nil)
+	raw := encodeSegments([]bool{false, false, false}, nil)
 	raw[len(raw)-1] |= 1 << 3
-	if _, _, _, err := decodeTables(raw); err == nil ||
+	if _, _, err := decodeSegments(raw); err == nil ||
 		!strings.Contains(err.Error(), "bits set past segment 2") {
-		t.Errorf("a padding bit set in the data bitmap was not reported: %v", err)
+		t.Errorf("a padding bit set in the bitmap was not reported: %v", err)
+	}
+}
+
+// TestSnapsegLayoutIsPinned holds `snapseg.dat` to its documented bytes. A
+// round trip through encodeSegments / decodeSegments cannot catch a layout
+// change, since both sides would move together; these literals can.
+func TestSnapsegLayoutIsPinned(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		data, elems []bool
+		want        []byte
+	}{
+		{
+			name: "no passive segments",
+			want: []byte{0, 0, 0, 0, 0, 0, 0, 0},
+		},
+		{
+			// Data bits first, then element bits in the same bit sequence,
+			// least significant bit first: d0 d1 d2 e0 e1 = 1 0 1 0 1.
+			name:  "data then elements in one byte",
+			data:  []bool{true, false, true},
+			elems: []bool{false, true},
+			want:  []byte{3, 0, 0, 0, 2, 0, 0, 0, 0b0001_0101},
+		},
+		{
+			// Seven data bits, then the element bits cross into byte two.
+			name:  "elements crossing a byte boundary",
+			data:  []bool{false, false, false, false, false, false, true},
+			elems: []bool{true, false, true},
+			want:  []byte{7, 0, 0, 0, 3, 0, 0, 0, 0b1100_0000, 0b0000_0010},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := encodeSegments(tc.data, tc.elems)
+			if !bytes.Equal(got, tc.want) {
+				t.Fatalf("snapseg.dat slice: got % x, want % x", got, tc.want)
+			}
+			data, elems, err := decodeSegments(tc.want)
+			if err != nil {
+				t.Fatalf("decodeSegments: %v", err)
+			}
+			if fmt.Sprint(data) != fmt.Sprint(append([]bool{}, tc.data...)) ||
+				fmt.Sprint(elems) != fmt.Sprint(append([]bool{}, tc.elems...)) {
+				t.Errorf("decoded %v / %v, want %v / %v", data, elems, tc.data, tc.elems)
+			}
+		})
+	}
+
+	// The slice's offset and length live in the index record, after the
+	// `snaptab.dat` pair.
+	raw := encodeIndex([]IndexRecord{{SegOffset: 0x1122, SegLength: 0x33}})
+	rec := raw[indexHeaderSize:]
+	if len(rec) != 88 {
+		t.Fatalf("an index record is %d bytes, want 88", len(rec))
+	}
+	if got := binary.LittleEndian.Uint64(rec[72:]); got != 0x1122 {
+		t.Errorf("SegOffset at record byte 72 is %#x", got)
+	}
+	if got := binary.LittleEndian.Uint64(rec[80:]); got != 0x33 {
+		t.Errorf("SegLength at record byte 80 is %#x", got)
+	}
+}
+
+// TestASegmentSliceWithAHostileCountIsRefusedBeforeAllocating: the counts
+// come from the file, so a slice claiming four billion segments must be
+// refused by the length check, not by running out of memory.
+func TestASegmentSliceWithAHostileCountIsRefusedBeforeAllocating(t *testing.T) {
+	raw := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	var err error
+	allocs := testing.AllocsPerRun(10, func() { _, _, err = decodeSegments(raw) })
+	if err == nil || !strings.Contains(err.Error(), "4294967295 passive data") {
+		t.Fatalf("a hostile count was not refused: %v", err)
+	}
+	// Only the error itself is allocated; nothing sized by the count.
+	if allocs > 5 {
+		t.Errorf("refusing a hostile count made %v allocations", allocs)
 	}
 }
 
@@ -477,6 +552,70 @@ func TestUnknownVersionIsADiagnosticNotAnError(t *testing.T) {
 	}
 	if !strings.Contains(uv.Error(), "linear replay") {
 		t.Errorf("the diagnostic does not say what happens instead: %v", uv)
+	}
+}
+
+// TestThePreviousVersionIsRefused: format version 2 stored the drop state
+// inside `snaptab.dat`, for every segment. Its index and its page-store
+// sidecar must both hit the version gate — a diagnostic that sends the caller
+// to linear replay — rather than be read as the current layout.
+func TestThePreviousVersionIsRefused(t *testing.T) {
+	if SnapshotFormatVersion != 3 {
+		t.Fatalf("SnapshotFormatVersion is %d; this test pins the refusal of 2", SnapshotFormatVersion)
+	}
+	idx := encodeIndex([]IndexRecord{{Ordinal: 0, CrossingSeq: -1}})
+	binary.LittleEndian.PutUint16(idx[4:], 2)
+	_, err := decodeIndex(idx)
+	if uv, ok := err.(*UnsupportedVersionError); !ok || uv.Version != 2 || uv.Stream != NamespaceIndex {
+		t.Errorf("a version-2 index produced %T: %v", err, err)
+	}
+
+	c := NewPerTraceCache()
+	p := page(1)
+	if err := c.Insert(HashPage(p), p); err != nil {
+		t.Fatal(err)
+	}
+	pages := encodePageStore(c)
+	binary.LittleEndian.PutUint16(pages[pageStoreSidecarOffset+4:], 2)
+	_, err = decodePageStore(pages)
+	if uv, ok := err.(*UnsupportedVersionError); !ok || uv.Version != 2 || uv.Stream != NamespacePages {
+		t.Errorf("a version-2 page store produced %T: %v", err, err)
+	}
+}
+
+// TestLoadReportsAVersionTwoContainerAsAVersionNotAsIncomplete: a version-2
+// container has no `snapseg.dat`. `Load` must read the index version before it
+// demands that stream, or it would call the set "incomplete" — still a
+// fallback to linear replay, but for the wrong stated reason.
+func TestLoadReportsAVersionTwoContainerAsAVersionNotAsIncomplete(t *testing.T) {
+	b, err := NewBuilder([]QuiescentPoint{{Ordinal: 0, CrossingSeq: -1}}, NewTiers(false), EncodeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Add(&Snapshot{Point: 0, MemoryBytes: PageSize, Memory: page(7)}); err != nil {
+		t.Fatal(err)
+	}
+	streams := b.Streams()
+	delete(streams, NamespaceSegments)
+	binary.LittleEndian.PutUint16(streams[NamespaceIndex][4:], 2)
+	binary.LittleEndian.PutUint16(streams[NamespacePages][pageStoreSidecarOffset+4:], 2)
+
+	path := filepath.Join(t.TempDir(), "v2.ct")
+	if err := ctfsffi.Create(path, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctfsffi.Append(path, streams); err != nil {
+		t.Fatal(err)
+	}
+	set, diag, err := Load(path, false)
+	if err != nil {
+		t.Fatalf("a version-2 container is an error, not a diagnostic: %v", err)
+	}
+	if set != nil {
+		t.Fatal("a version-2 container was loaded as a usable snapshot set")
+	}
+	if !strings.Contains(diag, "version 2") || !strings.Contains(diag, "linear replay") {
+		t.Errorf("the diagnostic does not name the version and the fallback: %q", diag)
 	}
 }
 

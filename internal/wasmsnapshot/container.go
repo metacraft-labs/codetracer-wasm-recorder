@@ -143,7 +143,7 @@ func (b *Builder) Add(s *Snapshot) error {
 
 	layBytes := encodeRegions(regions)
 	globBytes := encodeGlobals(s.Globals)
-	tabBytes := encodeTables(s.Tables)
+	tabBytes := encodeTables(s.Tables, s.DroppedData, s.DroppedElements)
 
 	b.records[i].Flags |= flagHasSnapshot
 	b.records[i].MemoryBytes = s.MemoryBytes
@@ -381,15 +381,17 @@ func (s *Set) Snapshot(r IndexRecord) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	tables, err := decodeTables(tabRaw)
+	tables, droppedData, droppedElems, err := decodeTables(tabRaw)
 	if err != nil {
 		return nil, err
 	}
 	snap := &Snapshot{
-		Point:       int(r.Ordinal),
-		MemoryBytes: r.MemoryBytes,
-		Globals:     globals,
-		Tables:      tables,
+		Point:           int(r.Ordinal),
+		MemoryBytes:     r.MemoryBytes,
+		Globals:         globals,
+		Tables:          tables,
+		DroppedData:     droppedData,
+		DroppedElements: droppedElems,
 	}
 	if r.MemoryBytes > 0 {
 		snap.Memory = memory

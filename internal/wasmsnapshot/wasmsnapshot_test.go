@@ -372,7 +372,7 @@ func TestGlobalAndTableStreamsRoundTrip(t *testing.T) {
 		{RefType: 0x70, Elements: []int32{0, NullElement, 3}},
 		{RefType: 0x70, Elements: nil},
 	}
-	tback, err := decodeTables(encodeTables(ts))
+	tback, _, _, err := decodeTables(encodeTables(ts, nil, nil))
 	if err != nil {
 		t.Fatalf("decodeTables: %v", err)
 	}
@@ -381,6 +381,58 @@ func TestGlobalAndTableStreamsRoundTrip(t *testing.T) {
 	}
 	if fmt.Sprint(tback[0]) != fmt.Sprint(ts[0]) {
 		t.Errorf("table 0 round trip: got %v, want %v", tback[0], ts[0])
+	}
+}
+
+// TestSegmentDropStateRoundTrips holds the `snaptab.dat` drop bitmaps to
+// their layout: every bit lands on its own segment (counts that are, and are
+// not, a multiple of eight, so the last byte's padding is exercised), the
+// tables before them are unaffected, and a slice that is short, or that sets a
+// bit past its last segment, is reported rather than misread.
+func TestSegmentDropStateRoundTrips(t *testing.T) {
+	ts := []TableValue{{RefType: 0x70, Elements: []int32{2, NullElement}}}
+	for _, tc := range []struct {
+		name        string
+		data, elems []bool
+	}{
+		{"no segments", []bool{}, []bool{}},
+		{"one dropped data segment", []bool{true}, []bool{}},
+		{"exactly a byte", []bool{false, true, false, false, true, true, false, true},
+			[]bool{true, false}},
+		{"past a byte boundary", []bool{true, false, false, false, false, false, false, false, false, true},
+			[]bool{false, false, false, false, false, false, false, false, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := encodeTables(ts, tc.data, tc.elems)
+			tback, data, elems, err := decodeTables(raw)
+			if err != nil {
+				t.Fatalf("decodeTables: %v", err)
+			}
+			if fmt.Sprint(tback) != fmt.Sprint(ts) {
+				t.Errorf("tables: got %v, want %v", tback, ts)
+			}
+			if fmt.Sprint(data) != fmt.Sprint(tc.data) {
+				t.Errorf("dropped data: got %v, want %v", data, tc.data)
+			}
+			if fmt.Sprint(elems) != fmt.Sprint(tc.elems) {
+				t.Errorf("dropped elements: got %v, want %v", elems, tc.elems)
+			}
+			for cut := 1; cut < len(raw)-4; cut++ {
+				// Every strict prefix that still holds the table count is
+				// structurally short; none may decode.
+				if _, _, _, err := decodeTables(raw[:len(raw)-cut]); err == nil {
+					t.Errorf("a slice %d byte(s) short decoded without error", cut)
+				}
+			}
+		})
+	}
+
+	// Three data segments, so bits 3..7 of the bitmap byte are padding.
+	raw := encodeTables(nil, []bool{false, false, false}, nil)
+	raw[len(raw)-1] |= 1 << 3
+	if _, _, _, err := decodeTables(raw); err == nil ||
+		!strings.Contains(err.Error(), "bits set past segment 2") {
+		t.Errorf("a padding bit set in the data bitmap was not reported: %v", err)
 	}
 }
 

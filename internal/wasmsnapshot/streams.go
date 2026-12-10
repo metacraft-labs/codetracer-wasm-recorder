@@ -16,7 +16,16 @@ import (
 // else**. `Load` therefore reports an `*UnsupportedVersionError` as a
 // diagnostic and the caller falls back to linear replay, instead of rejecting
 // a recording it is perfectly able to materialise.
-const SnapshotFormatVersion uint16 = 1
+//
+// Revisions:
+//
+//   - 1: memory, globals and tables.
+//   - 2: each `snaptab.dat` slice also carries one dropped bit per data and
+//     element segment (see `encodeTables`). A version-1 snapshot is refused
+//     by this gate rather than read as "nothing was dropped": that reading
+//     is wrong for any module that ran `data.drop` or `elem.drop`, and the
+//     linear replay the gate falls back to is right for every module.
+const SnapshotFormatVersion uint16 = 2
 
 // CASFormat is the CAS spec §4 algorithm identifier, carried in `snapshot.idx` so a
 // future hash-family transition is detectable rather than silent.
@@ -60,7 +69,8 @@ const (
 	NamespacePages = "snappages.ns"
 	// NamespaceGlobals carries global values per snapshot.
 	NamespaceGlobals = "snapglob.dat"
-	// NamespaceTables carries table contents per snapshot.
+	// NamespaceTables carries table contents per snapshot, followed by which
+	// passive data and element segments have been dropped.
 	NamespaceTables = "snaptab.dat"
 )
 
@@ -451,7 +461,22 @@ func decodeGlobals(raw []byte) ([]GlobalValue, error) {
 	return out, nil
 }
 
-func encodeTables(ts []TableValue) []byte {
+// encodeTables renders one snapshot's `snaptab.dat` slice: the tables, then
+// the segment drop state.
+//
+//	[table_count u32]
+//	table_count × [ref_type u8][reserved 3][element_count u32][element i32 …]
+//	[data_count u32][elem_count u32]
+//	[data bitmap: ceil(data_count/8) bytes][elem bitmap: ceil(elem_count/8) bytes]
+//
+// Bit i of a bitmap (byte i/8, least significant bit first) is set when
+// segment i is dropped; the unused high bits of each bitmap's last byte are
+// zero, and the decoder holds them to that. The drop state rides in this
+// stream rather than in a seventh namespace so that a reader which does not
+// know about it cannot skip it: it changes the slice layout, which is why it
+// came with a `SnapshotFormatVersion` bump, and an older reader therefore
+// falls back to linear replay instead of restoring dropped segments as live.
+func encodeTables(ts []TableValue, droppedData, droppedElems []bool) []byte {
 	out := make([]byte, 4)
 	binary.LittleEndian.PutUint32(out, uint32(len(ts)))
 	var scratch [4]byte
@@ -464,28 +489,34 @@ func encodeTables(ts []TableValue) []byte {
 			out = append(out, scratch[:]...)
 		}
 	}
-	return out
+	binary.LittleEndian.PutUint32(scratch[:], uint32(len(droppedData)))
+	out = append(out, scratch[:]...)
+	binary.LittleEndian.PutUint32(scratch[:], uint32(len(droppedElems)))
+	out = append(out, scratch[:]...)
+	out = appendBitmap(out, droppedData)
+	return appendBitmap(out, droppedElems)
 }
 
-func decodeTables(raw []byte) ([]TableValue, error) {
+// decodeTables reads back one `snaptab.dat` slice written by encodeTables.
+func decodeTables(raw []byte) (tables []TableValue, droppedData, droppedElems []bool, err error) {
 	if len(raw) == 0 {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	if len(raw) < 4 {
-		return nil, fmt.Errorf("wasmsnapshot: %s slice is %d bytes", NamespaceTables, len(raw))
+		return nil, nil, nil, fmt.Errorf("wasmsnapshot: %s slice is %d bytes", NamespaceTables, len(raw))
 	}
 	n := int(binary.LittleEndian.Uint32(raw))
 	at := 4
-	out := make([]TableValue, 0, n)
+	tables = make([]TableValue, 0, n)
 	for i := 0; i < n; i++ {
 		if at+8 > len(raw) {
-			return nil, fmt.Errorf("wasmsnapshot: %s slice is truncated at table %d", NamespaceTables, i)
+			return nil, nil, nil, fmt.Errorf("wasmsnapshot: %s slice is truncated at table %d", NamespaceTables, i)
 		}
 		t := TableValue{RefType: raw[at]}
 		count := int(binary.LittleEndian.Uint32(raw[at+4:]))
 		at += 8
 		if count < 0 || at+count*4 > len(raw) {
-			return nil, fmt.Errorf(
+			return nil, nil, nil, fmt.Errorf(
 				"wasmsnapshot: %s table %d declares %d element(s) but the slice is %d bytes",
 				NamespaceTables, i, count, len(raw))
 		}
@@ -494,13 +525,65 @@ func decodeTables(raw []byte) ([]TableValue, error) {
 			t.Elements[j] = int32(binary.LittleEndian.Uint32(raw[at:]))
 			at += 4
 		}
-		out = append(out, t)
+		tables = append(tables, t)
+	}
+
+	if at+8 > len(raw) {
+		return nil, nil, nil, fmt.Errorf(
+			"wasmsnapshot: %s slice ends before its segment counts", NamespaceTables)
+	}
+	dataCount := int(binary.LittleEndian.Uint32(raw[at:]))
+	elemCount := int(binary.LittleEndian.Uint32(raw[at+4:]))
+	at += 8
+	if droppedData, at, err = readBitmap(raw, at, dataCount, "data"); err != nil {
+		return nil, nil, nil, err
+	}
+	if droppedElems, at, err = readBitmap(raw, at, elemCount, "element"); err != nil {
+		return nil, nil, nil, err
 	}
 	if at != len(raw) {
-		return nil, fmt.Errorf(
+		return nil, nil, nil, fmt.Errorf(
 			"wasmsnapshot: %s slice has %d trailing byte(s)", NamespaceTables, len(raw)-at)
 	}
-	return out, nil
+	return tables, droppedData, droppedElems, nil
+}
+
+// bitmapBytes is the size of a bitmap of n bits.
+func bitmapBytes(n int) int { return (n + 7) / 8 }
+
+// appendBitmap appends bits as a least-significant-bit-first bitmap.
+func appendBitmap(out []byte, bits []bool) []byte {
+	bm := make([]byte, bitmapBytes(len(bits)))
+	for i, set := range bits {
+		if set {
+			bm[i/8] |= 1 << (i % 8)
+		}
+	}
+	return append(out, bm...)
+}
+
+// readBitmap reads n bits written by appendBitmap at raw[at:], returning the
+// offset just past them. `what` names the segment kind for a diagnostic.
+func readBitmap(raw []byte, at, n int, what string) ([]bool, int, error) {
+	size := bitmapBytes(n)
+	if n < 0 || at+size > len(raw) {
+		return nil, at, fmt.Errorf(
+			"wasmsnapshot: %s slice declares %d %s segment(s) but is %d bytes",
+			NamespaceTables, n, what, len(raw))
+	}
+	bm := raw[at : at+size]
+	if n%8 != 0 && bm[size-1]>>(n%8) != 0 {
+		// A set bit past the last segment is not a drop of anything; it is a
+		// stream that does not say what it claims to.
+		return nil, at, fmt.Errorf(
+			"wasmsnapshot: %s slice's %s segment bitmap has bits set past segment %d",
+			NamespaceTables, what, n-1)
+	}
+	bits := make([]bool, n)
+	for i := range bits {
+		bits[i] = bm[i/8]&(1<<(i%8)) != 0
+	}
+	return bits, at + size, nil
 }
 
 // refTypeName renders a table's reference type for a diagnostic.

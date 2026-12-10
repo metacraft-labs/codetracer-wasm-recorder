@@ -337,10 +337,17 @@ Four things are load-bearing:
 
 * **Quiescent points only.** A snapshot may be taken only between exported
   calls, where the WASM stack is empty and linear memory + globals + tables
-  *are* the whole state (spec §3). That is what makes a snapshot resumable by
+  + which passive data/element segments have been dropped *are* the whole
+  state (spec §3 names the first three; the fourth is what `data.drop` /
+  `elem.drop` change, and leaving it out restored dropped segments as live).
+  That is what makes a snapshot resumable by
   any engine and lets `internal/wasmsnapshot/quiescent.go` enumerate legal
   snapshot points from the boundary log alone, without replaying.
   `boundarylog.Options.AtQuiescentPoint` is the only supported capture site.
+  The drop bits ride at the end of each `snaptab.dat` slice, which is why
+  `SnapshotFormatVersion` is 2: a version-1 snapshot cannot say what was
+  dropped, so it falls back to linear replay rather than being restored.
+  `internal/wasmsnapshot/segment_drop_test.go` is the pin.
 * **Snapshots are derived data.** They are reconstructible from
   `(module + boundary log)` and may be discarded and re-derived at a different
   density (`--snapshot-every`) without re-recording.

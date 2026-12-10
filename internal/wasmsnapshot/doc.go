@@ -21,9 +21,12 @@
 //
 //  1. **Snapshots are taken at quiescent points only** (snapshot spec §3). A
 //     quiescent point is a moment when no exported function is executing. The
-//     WASM stack is empty there, so linear memory + globals + tables *are* the
+//     WASM stack is empty there, so linear memory + globals + tables, plus
+//     which passive data and element segments have been dropped, *are* the
 //     entire state and no engine-internal execution context has to be
 //     captured — which is what makes such a snapshot resumable by any engine.
+//     (The snapshot spec lists the first three; see `Snapshot` for why the
+//     drop state is the fourth.)
 //     `quiescent.go` identifies them from the boundary log alone.
 //
 //  2. **Snapshots are derived data.** They are fully reconstructible from

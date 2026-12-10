@@ -103,8 +103,13 @@ func segmentDropModule() []byte {
 		name string
 		fn   byte
 	}{
-		{"drop_data0", 0}, {"read_data0", 1}, {"read_data1", 2},
-		{"drop_elem0", 3}, {"init_elem0", 4}, {"target", 5}, {"call_slot0", 6},
+		{"drop_data0", 0},
+		{"read_data0", 1},
+		{"read_data1", 2},
+		{"drop_elem0", 3},
+		{"init_elem0", 4},
+		{"target", 5},
+		{"call_slot0", 6},
 	}
 	var exportItems [][]byte
 	for _, e := range exports {

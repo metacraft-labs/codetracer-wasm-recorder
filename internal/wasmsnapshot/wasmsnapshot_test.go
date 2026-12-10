@@ -397,10 +397,16 @@ func TestSegmentDropStateRoundTrips(t *testing.T) {
 	}{
 		{"no segments", []bool{}, []bool{}},
 		{"one dropped data segment", []bool{true}, []bool{}},
-		{"exactly a byte", []bool{false, true, false, false, true, true, false, true},
-			[]bool{true, false}},
-		{"past a byte boundary", []bool{true, false, false, false, false, false, false, false, false, true},
-			[]bool{false, false, false, false, false, false, false, false, true}},
+		{
+			"exactly a byte",
+			[]bool{false, true, false, false, true, true, false, true},
+			[]bool{true, false},
+		},
+		{
+			"past a byte boundary",
+			[]bool{true, false, false, false, false, false, false, false, false, true},
+			[]bool{false, false, false, false, false, false, false, false, true},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := encodeTables(ts, tc.data, tc.elems)

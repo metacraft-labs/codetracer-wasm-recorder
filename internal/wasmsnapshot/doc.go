@@ -19,15 +19,15 @@
 // Four properties are load-bearing and each is enforced by code here rather
 // than left to convention:
 //
-//  1. **Snapshots are taken at quiescent points only** (snapshot spec §3). A
-//     quiescent point is a moment when no exported function is executing. The
-//     WASM stack is empty there, so linear memory + globals + tables, plus
-//     which passive data and element segments have been dropped, *are* the
-//     entire state and no engine-internal execution context has to be
-//     captured — which is what makes such a snapshot resumable by any engine.
-//     (The snapshot spec lists the first three; see `Snapshot` for why the
-//     drop state is the fourth.)
-//     `quiescent.go` identifies them from the boundary log alone.
+//  1. **Snapshots are taken at quiescent points only.** A quiescent point is
+//     a moment when no exported function is executing. The WASM stack is
+//     empty there, so the module's entire state is its linear memory, its
+//     globals, its tables and its segment drop state (which passive data and
+//     element segments `data.drop` / `elem.drop` have removed), and a
+//     snapshot holds exactly those four. No engine-internal execution context
+//     has to be captured, which is what makes such a snapshot resumable by any
+//     engine. `quiescent.go` identifies quiescent points from the boundary log
+//     alone.
 //
 //  2. **Snapshots are derived data.** They are fully reconstructible from
 //     `(module + boundary log)` and may be discarded and re-derived at a

@@ -27,8 +27,9 @@ type GlobalValue struct {
 // `Reference` values. A wazero reference is a `uintptr` into engine-owned
 // memory, meaningful only inside the process that minted it; writing those
 // into a snapshot would produce a file that appears portable and is not.
-// Snapshot spec §3 makes engine-independence the whole reason quiescent points
-// were chosen, so the table encoding has to honour it too.
+// Snapshots are taken only at quiescent points so that any engine can resume
+// from one (see `Snapshot`), and the table encoding has to keep that promise
+// too.
 type TableValue struct {
 	// RefType is wasm.RefTypeFuncref or wasm.RefTypeExternref.
 	RefType byte
@@ -40,21 +41,25 @@ type TableValue struct {
 // NullElement marks an empty table slot.
 const NullElement int32 = -1
 
-// Snapshot is a module's entire state at a quiescent point.
+// Snapshot is a module's entire state at a quiescent point: its linear
+// memory, its globals, its tables and its segment drop state.
 //
-// There is deliberately no execution-context field. Snapshot spec §3: at a
-// quiescent point "the WASM stack is empty, so linear memory + globals +
-// tables *are* the entire state". Mid-call snapshots, which would need the
-// interpreter's stack and would make the format engine-specific, are out of
-// scope for V2 (§11).
+// Those four are everything a WebAssembly instance can change about itself.
+// Function code never changes, and a data or element segment can change only
+// by being dropped. Execution context is the one other kind of state, and a
+// quiescent point falls between two exported calls, where no function is
+// running and the WASM stack is empty. So a snapshot has no execution-context
+// field. Leaving the interpreter's stack out is also what makes the format
+// engine-independent, so any engine can resume from it. A snapshot taken
+// inside a call would need that stack, so this package does not take one.
 //
-// That list is one item short, and the two drop vectors below are the item:
-// `data.drop` and `elem.drop` (bulk memory operations) change what a later
-// `memory.init` / `table.init` does — on a dropped segment it traps — and
-// that state lives in none of memory, globals or tables. Without it, a
-// restored module has every dropped segment live again, and a replay resumed
-// from the snapshot completes a `memory.init` the original execution trapped
-// on.
+// The segment drop state is `DroppedData` and `DroppedElements`. The bulk
+// memory instructions `data.drop` and `elem.drop` change what a later
+// `memory.init` or `table.init` does: on a dropped segment it traps for any
+// non-zero length. Nothing in memory, globals or tables records a drop, so
+// without these vectors a restored module would have every dropped segment
+// live again, and a replay resumed from the snapshot would complete a
+// `memory.init` that the original execution trapped on.
 // https://webassembly.github.io/spec/core/exec/instructions.html#xref-syntax-instructions-syntax-instr-memory-mathsf-data-drop-x
 type Snapshot struct {
 	// Point is the ordinal of the quiescent point this captures.
@@ -196,7 +201,8 @@ type passiveSegments struct {
 
 // passiveSegmentsOf reads which segments are passive from the module's
 // decoded source. The instance alone cannot say: wazero stores a nil instance
-// for an active element segment exactly as it does for a dropped one.
+// for an active data or element segment, and for a declarative element
+// segment, exactly as it does for a dropped one.
 func passiveSegmentsOf(mi *wasm.ModuleInstance) (passiveSegments, error) {
 	var ps passiveSegments
 	if mi.Source == nil {
@@ -292,9 +298,12 @@ func (s *Snapshot) Restore(mod api.Module) error {
 	if err != nil {
 		return err
 	}
-	// The segment checks run before anything is written, so a snapshot that
-	// cannot be restored into this module is refused with the module as it
-	// was. The drops themselves are applied last.
+	// The segment checks run before anything is written, so a snapshot whose
+	// segment drop state does not fit this module is refused with the module
+	// as it was. The memory, global and table checks below run as each part is
+	// written, so a mismatch there can leave the module partly restored, and
+	// the caller has to discard it (the boundary replay's Resume hook aborts
+	// the replay on any error). The drops themselves are applied last.
 	drops, err := s.planSegmentDrops(mi)
 	if err != nil {
 		return err

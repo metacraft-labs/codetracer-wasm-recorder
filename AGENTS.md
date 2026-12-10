@@ -336,21 +336,39 @@ wazero-snapshots run --boundary-log <program>.ct \
 Four things are load-bearing:
 
 * **Quiescent points only.** A snapshot may be taken only between exported
-  calls, where the WASM stack is empty and linear memory + globals + tables
-  + which passive data/element segments have been dropped *are* the whole
-  state (the fourth is what `data.drop` / `elem.drop` change, and leaving it
-  out restored dropped segments as live).
-  That is what makes a snapshot resumable by
-  any engine and lets `internal/wasmsnapshot/quiescent.go` enumerate legal
-  snapshot points from the boundary log alone, without replaying.
+  calls. The WASM stack is empty there, so the module's whole state is its
+  linear memory, globals, tables and segment drop state, and a snapshot holds
+  exactly those four. That is what makes a snapshot resumable by any engine
+  and lets `internal/wasmsnapshot/quiescent.go` enumerate legal snapshot
+  points from the boundary log alone, without replaying.
   `boundarylog.Options.AtQuiescentPoint` is the only supported capture site.
-  The drop bits live in their own `snapseg.dat` stream — one bit per
-  *passive* segment, data then elements, located by the index record's own
-  offset (`encodeSegments` documents the bytes, `TestSnapsegLayoutIsPinned`
-  pins them). `SnapshotFormatVersion` is 3: versions 1 (no drop state) and 2
-  (drop state for every segment, inside `snaptab.dat`) are both refused by
-  the version gate, index and `snappages.ns` sidecar alike, so they fall back
-  to linear replay rather than being misread.
+
+  Segment drop state is which passive data and element segments `data.drop`
+  / `elem.drop` have removed. It decides whether a later `memory.init` /
+  `table.init` traps, and nothing in memory, globals or tables records it.
+  It is stored in its own `snapseg.dat` stream — one bit per *passive*
+  segment, data then elements, located by the index record's own offset
+  (`encodeSegments` documents the bytes, `TestSnapsegLayoutIsPinned` pins
+  them). Active and declarative segments carry no bit because instantiation
+  drops them, as the WebAssembly spec requires, so every instance agrees on
+  them. **That relies on the runtime doing the same.** wazero used to keep
+  an active data segment live after copying it, so a `memory.init` on it
+  succeeded where a conforming engine traps, and a snapshot restored into a
+  fresh instance brought back a segment the original execution had dropped.
+  It also never held a passive `externref` element segment, so that segment
+  read as dropped before the module dropped it. `wasm.ModuleInstance.applyData`
+  and `buildElementInstances` now follow the spec;
+  `TestActiveSegmentsAreDroppedAtInstantiation` and
+  `TestAPassiveExternrefSegmentIsLiveUntilDropped` pin both.
+  `Restore` checks the drop state before it writes anything and applies the
+  drops last; its memory, global and table checks run as each part is
+  written, so a failed restore can leave the module partly written and the
+  caller discards it.
+
+  `SnapshotFormatVersion` is 3: versions 1 (no drop state) and 2 (drop state
+  for every segment, inside `snaptab.dat`) are both refused by the version
+  gate, index and `snappages.ns` sidecar alike, so they fall back to linear
+  replay rather than being misread.
   `internal/wasmsnapshot/segment_drop_test.go` is the behavioural pin.
 * **Snapshots are derived data.** They are reconstructible from
   `(module + boundary log)` and may be discarded and re-derived at a different

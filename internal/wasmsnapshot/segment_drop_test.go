@@ -405,6 +405,23 @@ func TestRestoreRefusesToReviveADroppedSegment(t *testing.T) {
 	require.Equal(t, []bool{false, false}, snap.DroppedData)
 	require.Equal(t, []bool{false}, snap.DroppedElements)
 
+	// The snapshot restored below drops data segment 1 and holds every other
+	// segment live. A restore that dropped what the snapshot drops before it
+	// found the segment it cannot revive would leave segment 1 dropped in the
+	// module it refused; the pristine snapshot drops nothing, so it cannot tell
+	// the two orders apart. The data case catches a restore that applies every
+	// drop before checking any segment, and the element case one that applies
+	// the data drops before it checks the element segments.
+	dropsData1 := *snap
+	dropsData1.DroppedData = []bool{false, true}
+
+	// Control: restored into a fresh instance, the snapshot does drop segment 1,
+	// so the module's segment 1 being live after a refusal means something.
+	restored := instantiateSegmentDropModule(t, ctx, rt, "restored")
+	require.NoError(t, dropsData1.Restore(restored))
+	require.True(t, errors.Is(callTrap(t, ctx, restored, "read_data1"),
+		wasmruntime.ErrRuntimeOutOfBoundsMemoryAccess))
+
 	for _, tc := range []struct{ drop, want string }{
 		{"drop_data0", "data segment 0 is live in the snapshot but already dropped"},
 		{"drop_elem0", "element segment 0 is live in the snapshot but already dropped"},
@@ -412,10 +429,11 @@ func TestRestoreRefusesToReviveADroppedSegment(t *testing.T) {
 		t.Run(tc.drop, func(t *testing.T) {
 			used := instantiateSegmentDropModule(t, ctx, rt, "used-"+tc.drop)
 			callVoid(t, ctx, used, tc.drop)
-			err := snap.Restore(used)
+			err := dropsData1.Restore(used)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.want)
-			// The refusal is decided before any segment is touched.
+			// The refusal is decided before any segment is touched: segment 1,
+			// which the snapshot drops, is still live in the module.
 			require.Equal(t, uint64(7), callOne(t, ctx, used, "read_data1"))
 		})
 	}

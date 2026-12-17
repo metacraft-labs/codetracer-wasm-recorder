@@ -59,6 +59,7 @@ test-tracewriter-go:
     CGO_ENABLED=0 go run ./internal/testing/gotestcensus \
         -expect TestCtfsWriterStoresEveryEventKindExactly \
         -expect TestCtfsWriterRefusesAnUnassignedEventKind \
+        -expect TestCtfsWriterRendersACallArgumentAsItsStepVariable \
         -- env CGO_ENABLED=1 go test -json -count=1 ./tracewriter/
 
 # Retained so older wrappers / docs that invoke `just test-tracewriter` keep

@@ -816,12 +816,15 @@ func cBytes(data []byte) *C.uint8_t {
 }
 
 // encodeValueCbor is the ONE place a ValueRecord is turned into the CBOR
-// value bytes the trace stores. Both places a value lands in a trace go
-// through it: the arguments a call record carries (stageCallArg) and the
-// variables a step carries (replayValueRecord). A parameter is recorded in
-// both — on the call and on the callee's entry step — so two encoders would
-// show the same value one way in the call trace and another way in the
-// variables pane; this function exists so that cannot happen.
+// value bytes the trace stores. Every place a compound value lands in a
+// trace goes through it: the arguments a call record carries
+// (stageCallArg), the variables a step carries (replayValueRecord), and
+// the compound values a call returns (replayReturnValue; scalar return
+// values keep their own FFI entry points). A parameter is recorded both on
+// the call and on the callee's entry step, and a returned value is often
+// assigned to a variable next, so separate encoders would show one value
+// one way in the call trace and another way in the variables pane; this
+// function exists so that cannot happen.
 //
 // It summarises rather than expands. Per kind, the kind, type name and FFI
 // type kind it records are:
@@ -843,7 +846,8 @@ func cBytes(data []byte) *C.uint8_t {
 //   - Reference: `Raw` `&0x<address>`, `*`; FFI_TYPE_POINTER.
 //   - BigInt: `Raw` `0x<hex bytes>` (prefixed `-` when negative), `BigInt`;
 //     FFI_TYPE_INT.
-//   - anything else: `Raw` with its `%v` text, `unknown`; FFI_TYPE_RAW.
+//   - anything else: `Raw` naming only its Go type (`<pkg.Type>`),
+//     `unknown`; FFI_TYPE_RAW. Never its contents.
 //
 // These are exactly the renderings step variables had before call records
 // carried arguments; call records adopted them, not the reverse, so no step
@@ -930,7 +934,9 @@ func (w *CtfsTraceWriter) encodeValueCbor(handle C.trace_writer_t, value tracety
 		}
 		rc, err = raw(C.int(C.FFI_TYPE_INT), "BigInt", repr)
 	default:
-		rc, err = raw(C.int(C.FFI_TYPE_RAW), "unknown", fmt.Sprintf("%v", value))
+		// A kind this encoder does not know yet: record which Go type it is,
+		// never its contents (`%v` would print every field and element).
+		rc, err = raw(C.int(C.FFI_TYPE_RAW), "unknown", fmt.Sprintf("<%T>", value))
 	}
 	if err != nil {
 		return nil, err
@@ -1001,12 +1007,22 @@ func (w *CtfsTraceWriter) replayReturnValue(handle C.trace_writer_t, value trace
 		C.free(unsafe.Pointer(cRepr))
 
 	default:
-		cTypeName := C.CString("unknown")
-		cRepr := C.CString(fmt.Sprintf("%v", value))
-		C.trace_writer_register_return_raw(handle,
-			cRepr, C.int(C.FFI_TYPE_RAW), cTypeName)
-		C.free(unsafe.Pointer(cTypeName))
-		C.free(unsafe.Pointer(cRepr))
+		// Struct, Sequence, Tuple, Reference and BigInt return values are
+		// recorded through the shared encoder, so a returned value is
+		// summarised exactly as the same value is when it is an argument or
+		// a variable (an empty Struct, `[...N elements]`, ...), and its
+		// contents never reach the trace. The scalar cases above keep their
+		// own entry points: their bytes predate the shared encoder and are
+		// left as they were.
+		data, err := w.encodeValueCbor(handle, value)
+		if err != nil {
+			// The call is still closed, without a value, rather than left
+			// open or given a rendering of the value's contents.
+			fmt.Fprintf(os.Stderr, "codetracer: cannot encode a return value: %v\n", err)
+			C.trace_writer_register_return(handle)
+			return
+		}
+		C.trace_writer_register_return_cbor(handle, cBytes(data), C.size_t(len(data)))
 	}
 }
 

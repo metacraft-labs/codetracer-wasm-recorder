@@ -60,6 +60,7 @@ test-tracewriter-go:
         -expect TestCtfsWriterStoresEveryEventKindExactly \
         -expect TestCtfsWriterRefusesAnUnassignedEventKind \
         -expect TestCtfsWriterRendersACallArgumentAsItsStepVariable \
+        -expect TestCtfsWriterSummarisesACompoundReturnValueAsItsVariable \
         -- env CGO_ENABLED=1 go test -json -count=1 ./tracewriter/
 
 # Retained so older wrappers / docs that invoke `just test-tracewriter` keep

@@ -32,6 +32,7 @@ package tracewriter
 #include "codetracer_trace_writer.h"
 #include "codetracer_trace_writer_columns.h"
 #include <stdlib.h>
+
 */
 import "C"
 
@@ -685,14 +686,29 @@ func (w *CtfsTraceWriter) replayEvent(handle C.trace_writer_t, event ctfsBuffere
 		C.free(unsafe.Pointer(cPath))
 
 	case ctfsEventCall:
-		// Replay each call argument as a variable just before the call so
-		// the Nim FFI can attach them to the call record (the FFI tracks a
-		// pendingCallArgs buffer; see trace_writer_register_call_arg in
-		// codetracer_trace_writer_ffi.nim).
+		// Each argument is replayed twice, on either side of the call:
+		//
+		// 1. Before it, staged with `trace_writer_register_call_arg`, which
+		//    the writer attaches to the call record's `args` and clears at
+		//    the next `trace_writer_register_call`.
+		// 2. After it, as a step variable. `trace_writer_register_call`
+		//    first flushes the pending step (the caller's call site) into
+		//    the caller's frame, and leaves no step open, so a variable
+		//    registered afterwards attaches to the next step written — the
+		//    callee's entry step, where the parameters are in scope.
+		//
+		// Registering the variables BEFORE the call (as this replay used to)
+		// put the callee's parameters on the caller's call-site step while
+		// the call record carried no arguments at all. See
+		// trace_writer_register_call and trace_writer_register_call_arg in
+		// codetracer-trace-format-nim's codetracer_trace_writer_ffi.nim.
+		for _, arg := range event.args {
+			w.stageCallArg(handle, arg)
+		}
+		C.trace_writer_register_call(handle, C.size_t(w.internedFuncId(event.functionId)))
 		for _, arg := range event.args {
 			w.replayVariableValue(handle, arg)
 		}
-		C.trace_writer_register_call(handle, C.size_t(w.internedFuncId(event.functionId)))
 
 	case ctfsEventReturn:
 		w.replayReturnValue(handle, event.returnValue)
@@ -740,6 +756,80 @@ func (w *CtfsTraceWriter) replayEvent(handle C.trace_writer_t, event ctfsBuffere
 		// Variable names are registered implicitly when their values land,
 		// so the standalone name event is a no-op here.
 	}
+}
+
+// stageCallArg stages one argument of the next call through
+// `trace_writer_register_call_arg`, which takes the value as a CBOR blob.
+// Scalars keep their kind (Int / Float / Bool / String / None) and the type
+// name `replayValueRecord` gives the same value as a variable; any other
+// kind is staged as Raw with its `%v` representation (`replayValueRecord`
+// also folds most compound values to Raw). An argument that cannot be
+// encoded is reported on stderr and left out of the call record; it is
+// still registered as a step variable by the caller.
+func (w *CtfsTraceWriter) stageCallArg(handle C.trace_writer_t, fvr tracetypes.FullValueRecord) {
+	name := w.variableNameById(fvr.VariableId)
+	if fvr.Value == nil {
+		return
+	}
+	enc := C.ct_value_encoder_new()
+	if enc == nil {
+		fmt.Fprintf(os.Stderr, "codetracer: cannot allocate a value encoder for call argument %q\n", name)
+		return
+	}
+	defer C.ct_value_encoder_free(enc)
+
+	typeId := func(kind C.int, typeName string) C.uint64_t {
+		cTypeName := C.CString(typeName)
+		defer C.free(unsafe.Pointer(cTypeName))
+		return C.uint64_t(C.trace_writer_ensure_type_id(handle, kind, cTypeName))
+	}
+	writeRaw := func(kind C.int, typeName string, repr string) C.int {
+		tid := typeId(kind, typeName)
+		if len(repr) == 0 {
+			return C.ct_value_write_raw(enc, nil, 0, tid)
+		}
+		buf := []byte(repr)
+		return C.ct_value_write_raw(enc, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), tid)
+	}
+
+	var rc C.int
+	switch v := fvr.Value.(type) {
+	case tracetypes.IntValueRecord:
+		rc = C.ct_value_write_int(enc, C.int64_t(v.I),
+			typeId(C.int(C.FFI_TYPE_INT), w.typeNameOrDefault(v.TypeId, "i64")))
+	case tracetypes.FloatValueRecord:
+		rc = C.ct_value_write_float(enc, C.double(v.F),
+			typeId(C.int(C.FFI_TYPE_FLOAT), w.typeNameOrDefault(v.TypeId, "f64")))
+	case tracetypes.BoolValueRecord:
+		b := 0
+		if v.B {
+			b = 1
+		}
+		rc = C.ct_value_write_bool_typed(enc, C.int(b), typeId(C.int(C.FFI_TYPE_BOOL), "bool"))
+	case tracetypes.StringValueRecord:
+		tid := typeId(C.int(C.FFI_TYPE_STRING), "string")
+		if len(v.Text) == 0 {
+			rc = C.ct_value_write_string(enc, nil, 0, tid)
+		} else {
+			buf := []byte(v.Text)
+			rc = C.ct_value_write_string(enc, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), tid)
+		}
+	case tracetypes.NilValueRecord:
+		rc = C.ct_value_write_none_typed(enc, typeId(C.int(C.FFI_TYPE_NONE), "None"))
+	default:
+		rc = writeRaw(C.int(C.FFI_TYPE_RAW), "unknown", fmt.Sprintf("%v", v))
+	}
+	if rc != 0 {
+		fmt.Fprintf(os.Stderr, "codetracer: cannot encode call argument %q: %s\n",
+			name, C.GoString(C.trace_writer_last_error()))
+		return
+	}
+
+	var outLen C.size_t
+	bytesPtr := C.ct_value_get_bytes(enc, &outLen)
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	C.trace_writer_register_call_arg(handle, cName, bytesPtr, outLen)
 }
 
 // replayVariableValue replays a FullValueRecord (variable name + value).

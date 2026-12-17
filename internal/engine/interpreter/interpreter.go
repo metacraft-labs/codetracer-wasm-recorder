@@ -4817,10 +4817,24 @@ func traceFunctionEntry(m *wasm.ModuleInstance, loggedCall *bool, functionRecord
 		}
 	}
 
-	if m.Record.CurrentCallsCount() > 0 {
+	// The call is registered BEFORE the callee's definition-line step. The
+	// CTFS writer's `register_call` flushes the pending step into the frame
+	// that is current at that moment (the caller's) and records the call's
+	// entry step as the next step written, so a definition-line step
+	// registered before the call would sit in the caller's frame and Step
+	// Over would stop on it. Registered after, it is the callee's entry
+	// step: every CodeTracer recorder writes a callee's entry step after its
+	// call is registered, never before. The arguments travel
+	// with the call; the trace writer attaches them to the call record and
+	// to this entry step, never to the caller's call-site step.
+	//
+	// The first recorded call (the entry function) gets no definition-line
+	// step: the trace's first step is the entry function's first line.
+	isFirstCall := m.Record.CurrentCallsCount() == 0
+	m.Record.RegisterCall(functionRecord.Name, functionRecord.FileName, tracetypes.Line(functionRecord.Line), args)
+	if !isFirstCall {
 		m.Record.RegisterStep(functionRecord.FileName, tracetypes.Line(functionRecord.Line))
 	}
-	m.Record.RegisterCall(functionRecord.Name, functionRecord.FileName, tracetypes.Line(functionRecord.Line), args)
 }
 
 func traceCurrentLocals(localRecords *[]wasmdebug.VariableRecord, offset uint64,
@@ -4858,8 +4872,13 @@ func traceInlineEntry(m *wasm.ModuleInstance, rec wasmdebug.InlineRecord, functi
 	// otherwise this will produce a wrong recording for now, as we currently assume
 	// we produce a call event before the first step I think (alexander)
 	// TODO: maybe an assert that `m.Record.CurrentCallsCount() > 0` ?
-	m.Record.RegisterStep(rec.FileName, tracetypes.Line(rec.Line))
+	//
+	// The caller's call-line step and its locals above stay in the caller's
+	// frame: `register_call` flushes them there. The inlined routine's
+	// definition-line step comes after the call, so it is the callee's entry
+	// step rather than a second caller step (see traceFunctionEntry).
 	m.Record.RegisterCall(rec.Name, rec.FileName, tracetypes.Line(rec.Line), args)
+	m.Record.RegisterStep(rec.FileName, tracetypes.Line(rec.Line))
 }
 
 func wasmCompatMax32bits(v1, v2 uint32) uint64 {

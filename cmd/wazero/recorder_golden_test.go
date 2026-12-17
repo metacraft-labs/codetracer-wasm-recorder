@@ -174,23 +174,15 @@ type goldenValue struct {
 // Recording / decoding helpers
 // ---------------------------------------------------------------------------
 
-// recordAndDumpFull compiles the named fixture (once per test binary;
-// see `recorder_golden_fixtures_test.go`), runs the wazero binary's
-// record path against it, then pipes the resulting `.ct` container
-// through `ct-print --full --strip-paths`.  Returns the decoded
-// document plus the absolute path of the wasm fixture (for path /
-// metadata assertions).
-//
-// The function calls `t.Skip` (with a clear `SKIP:` diagnostic, per
-// `verify-cli-convention-no-silent-skip.sh`) when `ct-print` is
-// missing — the only audit-approved skip condition for golden tests.
-// A missing Rust toolchain is NOT such a condition: it fails.  Every
-// other failure mode fails loudly so a regression in the recorder,
-// the writer, or `ct-print` itself surfaces immediately.
-func recordAndDumpFull(t *testing.T, basename string) (*goldenDoc, string) {
+// recordGoldenFixture compiles the named fixture, records it through the
+// wazero binary's normal `run --out-dir` path, and returns the `ct-print`
+// path, the produced `.ct` container and the wasm fixture path. It skips
+// (with a `SKIP:` diagnostic) only when `ct-print` is missing; see
+// recordAndDumpFull.
+func recordGoldenFixture(t *testing.T, basename string) (ctPrint, ctFile, wasmPath string) {
 	t.Helper()
 
-	ctPrint := ctPrintPath(t)
+	ctPrint = ctPrintPath(t)
 	if _, err := os.Stat(ctPrint); err != nil {
 		t.Skipf("SKIP: ct-print not found at %s — only available within the "+
 			"metacraft workspace where codetracer-trace-format-nim is a sibling.",
@@ -201,7 +193,7 @@ func recordAndDumpFull(t *testing.T, basename string) (*goldenDoc, string) {
 	fixture := goldenFixture(t, basename)
 
 	tmpDir := t.TempDir()
-	wasmPath := filepath.Join(tmpDir, basename+".wasm")
+	wasmPath = filepath.Join(tmpDir, basename+".wasm")
 	require.NoError(t, os.WriteFile(wasmPath, fixture, 0o700))
 
 	outDir := filepath.Join(tmpDir, "traces")
@@ -218,8 +210,28 @@ func recordAndDumpFull(t *testing.T, basename string) (*goldenDoc, string) {
 	require.True(t, len(candidates) > 0,
 		"expected at least one .ct artefact under %s; stderr:\n%s",
 		outDir, stderr)
+	return ctPrint, candidates[0], wasmPath
+}
 
-	cmd := exec.Command(ctPrint, "--full", "--strip-paths", candidates[0])
+// recordAndDumpFull compiles the named fixture (once per test binary;
+// see `recorder_golden_fixtures_test.go`), runs the wazero binary's
+// record path against it, then pipes the resulting `.ct` container
+// through `ct-print --full --strip-paths`.  Returns the decoded
+// document plus the absolute path of the wasm fixture (for path /
+// metadata assertions).
+//
+// The function calls `t.Skip` (with a clear `SKIP:` diagnostic, per
+// `verify-cli-convention-no-silent-skip.sh`) when `ct-print` is
+// missing — the only audit-approved skip condition for golden tests.
+// A missing Rust toolchain is NOT such a condition: it fails.  Every
+// other failure mode fails loudly so a regression in the recorder,
+// the writer, or `ct-print` itself surfaces immediately.
+func recordAndDumpFull(t *testing.T, basename string) (*goldenDoc, string) {
+	t.Helper()
+
+	ctPrint, ctFile, wasmPath := recordGoldenFixture(t, basename)
+
+	cmd := exec.Command(ctPrint, "--full", "--strip-paths", ctFile)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err,
 		"ct-print --full should succeed; output:\n%s", string(out))
@@ -230,7 +242,7 @@ func recordAndDumpFull(t *testing.T, basename string) (*goldenDoc, string) {
 
 	require.False(t, doc.Counts["steps"] == -1,
 		"ct-print returned sentinel counts (-1) for %s — the .ct container "+
-			"could not be parsed; counts=%v", candidates[0], doc.Counts)
+			"could not be parsed; counts=%v", ctFile, doc.Counts)
 
 	return &doc, wasmPath
 }

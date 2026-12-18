@@ -36,16 +36,24 @@ test-snapshots:
 # Both build variants, tested.
 test-all-variants: test test-snapshots
 
-# Run all Go tests (delegates to Makefile), then check that the dev shell
-# links the trace-writer library built from the sibling's current sources.
+# Run all Go tests (delegates to Makefile), then the shell checks that do
+# not belong in `go test`: the dev shell's trace-writer link, and the
+# spec/libsodium download recipes under a GitHub contents-API rate limit.
 test:
     make test
     just test-detect-trace-format
+    just test-download-without-anon-api
 
 # `scripts/detect-trace-format.sh` rebuilds a stale trace-writer library and
 # hands the linker exactly the one it chose.
 test-detect-trace-format:
     bash tests/detect-trace-format-test.sh
+
+# The spec-test and libsodium download recipes must still fetch their pinned
+# files when api.github.com answers with the anonymous rate-limit object.
+# Fixtures only: the curl shim never reaches the network.
+test-download-without-anon-api:
+    bash tests/download-without-anon-api-test.sh
 
 # Run the tracewriter package tests: the CTFS writer's, which are cgo-only
 # (`//go:build cgo`) because the writer links the codetracer-trace-format-nim

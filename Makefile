@@ -121,6 +121,13 @@ spectest_threads_testdata_dir := $(spectest_threads_dir)/testdata
 # It will likely be renamed to main in the future - https://github.com/WebAssembly/threads/issues/216.
 spec_version_threads := 3635ca51a17e57e106988846c5b0e0cc48ac04fc
 
+# These downloads take the pinned commit from codeload.github.com, not from
+# api.github.com/repos/.../contents. The contents listing is on the anonymous
+# REST quota; a spent quota returns an error object and `jq -r '.[] | .download_url'`
+# then fails with "Cannot index string with string \"download_url\"", or the
+# recipe writes nothing. scripts/fetch-pinned-github-dir.sh keeps the same
+# refs and the same one-level file set (no nested directories).
+
 .PHONY: build.spectest
 build.spectest:
 	@$(MAKE) build.spectest.v1
@@ -130,8 +137,9 @@ build.spectest:
 build.spectest.v1: # Note: wabt by default uses >1.0 features, so wast2json flags might drift as they include more. See WebAssembly/wabt#1878
 	@rm -rf $(spectest_v1_testdata_dir)
 	@mkdir -p $(spectest_v1_testdata_dir)
-	@cd $(spectest_v1_testdata_dir) \
-		&& curl -sSL 'https://api.github.com/repos/WebAssembly/spec/contents/test/core?ref=$(spec_version_v1)' | jq -r '.[]| .download_url' | grep -E ".wast" | xargs -Iurl curl -sJL url -O
+	@bash scripts/fetch-pinned-github-dir.sh \
+		WebAssembly/spec $(spec_version_v1) \
+		$(spectest_v1_testdata_dir) '.wast' test/core
 	@cd $(spectest_v1_testdata_dir) && for f in `find . -name '*.wast'`; do \
 		perl -pi -e 's/\(assert_return_canonical_nan\s(\(invoke\s"f32.demote_f64"\s\((f[0-9]{2})\.const\s[a-z0-9.+:-]+\)\))\)/\(assert_return $$1 \(f32.const nan:canonical\)\)/g' $$f; \
 		perl -pi -e 's/\(assert_return_arithmetic_nan\s(\(invoke\s"f32.demote_f64"\s\((f[0-9]{2})\.const\s[a-z0-9.+:-]+\)\))\)/\(assert_return $$1 \(f32.const nan:arithmetic\)\)/g' $$f; \
@@ -156,10 +164,9 @@ build.spectest.v1: # Note: wabt by default uses >1.0 features, so wast2json flag
 .PHONY: build.spectest.v2
 build.spectest.v2: # Note: SIMD cases are placed in the "simd" subdirectory.
 	@mkdir -p $(spectest_v2_testdata_dir)
-	@cd $(spectest_v2_testdata_dir) \
-		&& curl -sSL 'https://api.github.com/repos/WebAssembly/spec/contents/test/core?ref=$(spec_version_v2)' | jq -r '.[]| .download_url' | grep -E ".wast" | xargs -Iurl curl -sJL url -O
-	@cd $(spectest_v2_testdata_dir) \
-		&& curl -sSL 'https://api.github.com/repos/WebAssembly/spec/contents/test/core/simd?ref=$(spec_version_v2)' | jq -r '.[]| .download_url' | grep -E ".wast" | xargs -Iurl curl -sJL url -O
+	@bash scripts/fetch-pinned-github-dir.sh \
+		WebAssembly/spec $(spec_version_v2) \
+		$(spectest_v2_testdata_dir) '.wast' test/core test/core/simd
 	@cd $(spectest_v2_testdata_dir) && for f in `find . -name '*.wast'`; do \
 		wast2json --debug-names --no-check $$f || true; \
 	done # Ignore the error here as some tests (e.g. comments.wast right now) are not supported by wast2json yet.
@@ -169,8 +176,9 @@ build.spectest.v2: # Note: SIMD cases are placed in the "simd" subdirectory.
 .PHONY: build.spectest.threads
 build.spectest.threads:
 	@mkdir -p $(spectest_threads_testdata_dir)
-	@cd $(spectest_threads_testdata_dir) \
-		&& curl -sSL 'https://api.github.com/repos/WebAssembly/threads/contents/test/core?ref=$(spec_version_threads)' | jq -r '.[]| .download_url' | grep -E "atomic.wast" | xargs -Iurl curl -sJL url -O
+	@bash scripts/fetch-pinned-github-dir.sh \
+		WebAssembly/threads $(spec_version_threads) \
+		$(spectest_threads_testdata_dir) 'atomic.wast' test/core
 	@cd $(spectest_threads_testdata_dir) && for f in `find . -name '*.wast'`; do \
 		wast2json --enable-threads --debug-names $$f; \
 	done
@@ -290,10 +298,14 @@ fuzz:
 	@cd internal/integration_test/fuzz && cargo fuzz run memory_no_diff $(fuzz_default_flags) -max_total_time=$(fuzz_timeout_seconds)
 	@cd internal/integration_test/fuzz && cargo fuzz run validation $(fuzz_default_flags) -max_total_time=$(fuzz_timeout_seconds)
 
+.PHONY: libsodium
 libsodium:
-	cd ./internal/integration_test/libsodium/testdata && \
-		curl -s "https://api.github.com/repos/jedisct1/webassembly-benchmarks/contents/2022-12/wasm?ref=7e86d68e99e60130899fbe3b3ab6e9dce9187a7c" \
-		| jq -r '.[] | .download_url' | xargs -n 1 curl -LO
+	@mkdir -p internal/integration_test/libsodium/testdata
+	@bash scripts/fetch-pinned-github-dir.sh \
+		jedisct1/webassembly-benchmarks \
+		7e86d68e99e60130899fbe3b3ab6e9dce9187a7c \
+		internal/integration_test/libsodium/testdata \
+		'.' 2022-12/wasm
 
 #### CLI release related ####
 

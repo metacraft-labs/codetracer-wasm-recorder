@@ -1,5 +1,6 @@
 # Code Insights
 
+- Spec-test (`build.spectest.v1`, `.v2`, `.threads`) and `libsodium` downloads take the pinned commit from `codeload.github.com` via `scripts/fetch-pinned-github-dir.sh`. The anonymous `api.github.com/.../contents` listing is rate-limited per egress IP and returns an error object, which `jq -r '.[] | .download_url'` cannot index. The script copies only the directory level that listing returned (simd is its own directory; nested `meta/` is not included).
 - Dev shell remains pinned to `pkgs.go_1_24` to avoid Go 1.25 regressions until upstream fixes land; update the roadmap when the toolchain can move forward.
 - `DecodeModule` skips DWARF indexing when `dwarf.New` returns nil, preventing crashes on minimal modules.
 - DWARF lookups guard missing call-site metadata and tracing helpers skip absent debug info; tracing/DWARF/stylus coverage is still thin and needs focused tests.

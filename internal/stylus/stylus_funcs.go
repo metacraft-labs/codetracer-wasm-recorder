@@ -11,30 +11,53 @@ import (
 	"github.com/tetratelabs/wazero/tracewriter"
 )
 
-// exportFunc reduces boilerplate for building Stylus host hooks. It fetches the
-// next event and forwards it to fn.
+// argsFunc reconstructs, from a host call's own operands, the `args` byte
+// string Nitro's tracer records for that call, so the replay can compare
+// what the program asked for with what the recorded program asked for. It
+// runs BEFORE the recorded event is consumed and before any output is
+// written into the guest's memory.
+type argsFunc func(m api.Module, stack []uint64) []byte
+
+// exportFunc reduces boilerplate for building Stylus host hooks. It
+// reconstructs the call's arguments, matches the call against the next
+// recorded event by name AND arguments (`StylusTrace.nextHostCall`), and
+// forwards the matched event to fn, which replays its outputs.
 //
 // CTFS audit (mission goals #5/#6, /tmp/isonim-migration.txt section 1.60):
 // when the recorded EVM trace does not line up with the wasm execution
-// (mismatched event name, exhausted event list, memory-access failure inside
-// fn) we previously panicked unconditionally with no breadcrumb in the .ct
-// container.  Now we route the failure through register_special_event with
-// EventKindError + a "stylus_trace_mismatch" / "stylus_host_panic" metadata
-// tag before re-raising the panic, mirroring the EVM 1.39 / Cairo 1.50 /
-// PolkaVM 1.55 / Miden 1.56 / TON 1.57 Error-routing pattern.  The recorder
-// pipeline is responsible for finalising the partial trace before exit.
+// (mismatched event name or arguments, exhausted event list, memory-access
+// failure) we previously panicked unconditionally with no breadcrumb in the
+// .ct container.  Now we route the failure through register_special_event
+// with EventKindError + a "stylus_trace_mismatch" / "stylus_host_panic"
+// metadata tag before re-raising the panic, mirroring the EVM 1.39 / Cairo
+// 1.50 / PolkaVM 1.55 / Miden 1.56 / TON 1.57 Error-routing pattern.  The
+// recorder pipeline is responsible for finalising the partial trace before
+// exit.
+//
+// A mismatch is a hard failure of the replay: the
+// panic aborts the entrypoint, the trace state keeps the first failure, and
+// the CLI reports it and exits non-zero.  Replaying the recorded outputs of
+// a call the program did not make would hand it answers to a question it
+// never asked.
 func exportFunc(mb wazero.HostModuleBuilder, trace *StylusTrace, name string,
+	requestArgs argsFunc,
 	params, results []api.ValueType,
 	fn func(m api.Module, stack []uint64, event evmEvent),
 ) wazero.HostModuleBuilder {
 	// trace.errorRecord is set by exportSylusFunctions via the package-level
-	// wiring below.  Capturing it on the closure here keeps the existing 34
-	// call sites unchanged while still routing failures through the recorder.
+	// wiring below.  Capturing it on the closure here keeps the call sites
+	// short while still routing failures through the recorder.
 	record := trace.errorRecord
 	return mb.NewFunctionBuilder().
 		WithGoModuleFunction(api.GoModuleFunc(
 			func(ctx context.Context, m api.Module, stack []uint64) {
-				event, err := trace.nextEvent(name)
+				// Reading the operands can fault (a pointer outside
+				// linear memory); that is the program's fault, recorded
+				// as a host panic like a fault while writing outputs.
+				var args []byte
+				guardHostPanic(record, name, func() { args = requestArgs(m, stack) })
+
+				event, err := trace.nextHostCall(name, args)
 				if err != nil {
 					record.RegisterRecordEvent(
 						tracetypes.EventKindError,
@@ -42,23 +65,91 @@ func exportFunc(mb wazero.HostModuleBuilder, trace *StylusTrace, name string,
 						fmt.Sprintf("hook %q: %v", name, err))
 					panic(fmt.Sprint(err))
 				}
-				// Convert downstream panics from fn (e.g. wasm memory access
-				// failures inside readMemoryBytes/writeMemoryBytes) into an
-				// Error special-event before propagating, so the .ct
-				// container records the failure point.
-				defer func() {
-					if r := recover(); r != nil {
-						record.RegisterRecordEvent(
-							tracetypes.EventKindError,
-							"stylus_host_panic",
-							fmt.Sprintf("hook %q: %v", name, r))
-						panic(r)
-					}
-				}()
-				fn(m, stack, event)
+
+				guardHostPanic(record, name, func() { fn(m, stack, event) })
 			}),
 			params, results,
 		).Export(name)
+}
+
+// guardHostPanic runs body and converts a panic out of it (e.g. a wasm
+// memory access failure inside readMemoryBytes/writeMemoryBytes) into an
+// Error special-event before propagating it, so the .ct container records
+// the failure point.
+func guardHostPanic(record eventSink, name string, body func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			record.RegisterRecordEvent(
+				tracetypes.EventKindError,
+				"stylus_host_panic",
+				fmt.Sprintf("hook %q: %v", name, r))
+			panic(r)
+		}
+	}()
+	body()
+}
+
+// The `args` layouts below are those of Nitro's tracer, which records every
+// host I/O call with `trace!(name, env, [args...], [outs...])`. They were
+// read from Nitro at commit b72783f5a8cccaf59884d78a1b1c1c0a073fa631:
+// https://github.com/OffchainLabs/nitro/blob/b72783f5a8cccaf59884d78a1b1c1c0a073fa631/crates/wasm-libraries/user-host-trait/lib.rs
+// (`be!` is a big-endian integer). Hooks that take no input record empty
+// args. Layouts confirmed against recorded traces (codetracer
+// test-programs/stylus_fund_tracker/evm_trace.json and
+// src/db-backend/tests/fixtures/origin/stylus/simple_trivial_chain/evm_trace.json):
+// read_args, write_result, storage_load_bytes32, storage_cache_bytes32,
+// storage_flush_cache, native_keccak256, msg_reentrant, msg_value,
+// pay_for_memory_grow. The others are read from the Nitro source above and
+// no recorded trace in reach exercises them yet.
+
+// noArgs is the reconstruction for hooks Nitro traces with `&[]`.
+func noArgs(api.Module, []uint64) []byte { return []byte{} }
+
+// memArgs copies n bytes of guest memory at ptr. It copies because
+// wazero's Memory.Read returns a view, and the hook may overwrite the same
+// bytes when it replays the outputs.
+func memArgs(m api.Module, ptr, n uint64) []byte {
+	return append([]byte{}, readMemoryBytes(m.Memory(), uint32(ptr), uint32(n))...)
+}
+
+// payForMemoryGrowArgs reconstructs the page count as a u32 (4 bytes), the
+// width of the hostio's operand. Nitro's tracer records it narrower: the
+// hostio takes `pages: u32` but narrows it with `let pages = pages as u16;`
+// before `trace!("pay_for_memory_grow", self, be!(pages), &[])`, so the
+// recording holds 2 bytes ("0x0000" in the recorded traces in reach).
+// argsMatch accepts the 2-byte recording for the same value only, and a
+// 4-byte recording by plain equality.
+func payForMemoryGrowArgs(m api.Module, stack []uint64) []byte { return be32(stack[0]) }
+
+// storageFlushCacheArgs is `[be!(clear as u8)]`: one byte. Nitro's wasm
+// entry converts the i32 operand with `clear != 0` before the hostio sees
+// it (crates/stylus/src/host.rs at the commit above), so any non-zero
+// operand is recorded as 0x01, never as its low byte.
+func storageFlushCacheArgs(_ api.Module, stack []uint64) []byte {
+	if uint32(stack[0]) != 0 {
+		return []byte{1}
+	}
+	return []byte{0}
+}
+
+func be32(v uint64) []byte {
+	b := make([]byte, 4)
+	binary.BigEndian.PutUint32(b, uint32(v))
+	return b
+}
+
+func be64(v uint64) []byte {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint64(b, v)
+	return b
+}
+
+func concatArgs(parts ...[]byte) []byte {
+	out := []byte{}
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
 }
 
 // eventSink is the whole of the recorder surface `internal/stylus`
@@ -139,6 +230,7 @@ func exportSylusFunctions(mb wazero.HostModuleBuilder, trace *StylusTrace, recor
 
 func exportReadArgs(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "read_args",
+		noArgs,
 		[]api.ValueType{api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -151,6 +243,7 @@ func exportReadArgs(mb wazero.HostModuleBuilder, trace *StylusTrace, record even
 
 func exportWriteResult(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "write_result",
+		func(m api.Module, stack []uint64) []byte { return memArgs(m, stack[0], stack[1]) },
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -164,6 +257,7 @@ func exportWriteResult(mb wazero.HostModuleBuilder, trace *StylusTrace, record e
 
 func exportReadReturnData(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "read_return_data",
+		func(m api.Module, stack []uint64) []byte { return concatArgs(be32(stack[1]), be32(stack[2])) },
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32},
 		[]api.ValueType{api.ValueTypeI32},
 		func(m api.Module, stack []uint64, event evmEvent) {
@@ -178,6 +272,9 @@ func exportReadReturnData(mb wazero.HostModuleBuilder, trace *StylusTrace, recor
 
 func exportCreate2(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "create2",
+		func(m api.Module, stack []uint64) []byte {
+			return concatArgs(memArgs(m, stack[2], 32), memArgs(m, stack[3], 32), memArgs(m, stack[0], stack[1]))
+		},
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -200,6 +297,9 @@ func exportCreate2(mb wazero.HostModuleBuilder, trace *StylusTrace, record event
 
 func exportCreate1(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "create1",
+		func(m api.Module, stack []uint64) []byte {
+			return concatArgs(memArgs(m, stack[2], 32), memArgs(m, stack[0], stack[1]))
+		},
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -220,6 +320,7 @@ func exportCreate1(mb wazero.HostModuleBuilder, trace *StylusTrace, record event
 
 func exportAccountBalance(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "account_balance",
+		func(m api.Module, stack []uint64) []byte { return memArgs(m, stack[0], 20) },
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -235,6 +336,9 @@ func exportAccountBalance(mb wazero.HostModuleBuilder, trace *StylusTrace, recor
 
 func exportAccountCode(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "account_code",
+		func(m api.Module, stack []uint64) []byte {
+			return concatArgs(memArgs(m, stack[0], 20), be32(stack[1]), be32(stack[2]))
+		},
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32},
 		[]api.ValueType{api.ValueTypeI32},
 		func(m api.Module, stack []uint64, event evmEvent) {
@@ -252,6 +356,7 @@ func exportAccountCode(mb wazero.HostModuleBuilder, trace *StylusTrace, record e
 
 func exportAccountCodeSize(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "account_code_size",
+		func(m api.Module, stack []uint64) []byte { return memArgs(m, stack[0], 20) },
 		[]api.ValueType{api.ValueTypeI32},
 		[]api.ValueType{api.ValueTypeI32},
 		func(m api.Module, stack []uint64, event evmEvent) {
@@ -268,6 +373,7 @@ func exportAccountCodeSize(mb wazero.HostModuleBuilder, trace *StylusTrace, reco
 
 func exportAccountCodehash(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "account_codehash",
+		func(m api.Module, stack []uint64) []byte { return memArgs(m, stack[0], 20) },
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -283,6 +389,7 @@ func exportAccountCodehash(mb wazero.HostModuleBuilder, trace *StylusTrace, reco
 
 func exportReturnDataSize(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "return_data_size",
+		noArgs,
 		[]api.ValueType{}, []api.ValueType{api.ValueTypeI32},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			val := binary.BigEndian.Uint32(event.outs)
@@ -295,6 +402,7 @@ func exportReturnDataSize(mb wazero.HostModuleBuilder, trace *StylusTrace, recor
 
 func exportContractAddress(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "contract_address",
+		noArgs,
 		[]api.ValueType{api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -307,6 +415,7 @@ func exportContractAddress(mb wazero.HostModuleBuilder, trace *StylusTrace, reco
 
 func exportMsgReentrant(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "msg_reentrant",
+		noArgs,
 		[]api.ValueType{}, []api.ValueType{api.ValueTypeI32},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			val := binary.BigEndian.Uint32(event.outs)
@@ -319,6 +428,7 @@ func exportMsgReentrant(mb wazero.HostModuleBuilder, trace *StylusTrace, record 
 
 func exportMsgSender(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "msg_sender",
+		noArgs,
 		[]api.ValueType{api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -331,6 +441,7 @@ func exportMsgSender(mb wazero.HostModuleBuilder, trace *StylusTrace, record eve
 
 func exportMsgValue(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "msg_value",
+		noArgs,
 		[]api.ValueType{api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -343,6 +454,7 @@ func exportMsgValue(mb wazero.HostModuleBuilder, trace *StylusTrace, record even
 
 func exportTxInkPrice(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "tx_ink_price",
+		noArgs,
 		[]api.ValueType{}, []api.ValueType{api.ValueTypeI32},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			val := binary.BigEndian.Uint32(event.outs)
@@ -355,6 +467,7 @@ func exportTxInkPrice(mb wazero.HostModuleBuilder, trace *StylusTrace, record ev
 
 func exportTxGasPrice(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "tx_gas_price",
+		noArgs,
 		[]api.ValueType{api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -367,6 +480,7 @@ func exportTxGasPrice(mb wazero.HostModuleBuilder, trace *StylusTrace, record ev
 
 func exportTxOrigin(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "tx_origin",
+		noArgs,
 		[]api.ValueType{api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -379,6 +493,7 @@ func exportTxOrigin(mb wazero.HostModuleBuilder, trace *StylusTrace, record even
 
 func exportNativeKeccak256(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "native_keccak256",
+		func(m api.Module, stack []uint64) []byte { return memArgs(m, stack[0], stack[1]) },
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -395,6 +510,9 @@ func exportNativeKeccak256(mb wazero.HostModuleBuilder, trace *StylusTrace, reco
 
 func exportStorageCacheBytes32(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "storage_cache_bytes32",
+		func(m api.Module, stack []uint64) []byte {
+			return concatArgs(memArgs(m, stack[0], 32), memArgs(m, stack[1], 32))
+		},
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -412,6 +530,7 @@ func exportStorageCacheBytes32(mb wazero.HostModuleBuilder, trace *StylusTrace, 
 
 func exportStorageLoadBytes32(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "storage_load_bytes32",
+		func(m api.Module, stack []uint64) []byte { return memArgs(m, stack[0], 32) },
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -427,6 +546,7 @@ func exportStorageLoadBytes32(mb wazero.HostModuleBuilder, trace *StylusTrace, r
 
 func exportStorageFlushCache(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "storage_flush_cache",
+		storageFlushCacheArgs,
 		[]api.ValueType{api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			_ = event
@@ -438,6 +558,9 @@ func exportStorageFlushCache(mb wazero.HostModuleBuilder, trace *StylusTrace, re
 
 func exportEmitLog(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "emit_log",
+		func(m api.Module, stack []uint64) []byte {
+			return concatArgs(be32(stack[2]), memArgs(m, stack[0], stack[1]))
+		},
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -453,6 +576,9 @@ func exportEmitLog(mb wazero.HostModuleBuilder, trace *StylusTrace, record event
 
 func exportCallContract(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "call_contract",
+		func(m api.Module, stack []uint64) []byte {
+			return concatArgs(memArgs(m, stack[0], 20), be64(stack[4]), memArgs(m, stack[3], 32), memArgs(m, stack[1], stack[2]))
+		},
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI64, api.ValueTypeI32},
 		[]api.ValueType{api.ValueTypeI32},
 		func(m api.Module, stack []uint64, event evmEvent) {
@@ -475,6 +601,9 @@ func exportCallContract(mb wazero.HostModuleBuilder, trace *StylusTrace, record 
 
 func exportDelegateCallContract(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "delegate_call_contract",
+		func(m api.Module, stack []uint64) []byte {
+			return concatArgs(memArgs(m, stack[0], 20), be64(stack[3]), memArgs(m, stack[1], stack[2]))
+		},
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI64, api.ValueTypeI32},
 		[]api.ValueType{api.ValueTypeI32},
 		func(m api.Module, stack []uint64, event evmEvent) {
@@ -495,6 +624,9 @@ func exportDelegateCallContract(mb wazero.HostModuleBuilder, trace *StylusTrace,
 
 func exportStaticCallContract(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "static_call_contract",
+		func(m api.Module, stack []uint64) []byte {
+			return concatArgs(memArgs(m, stack[0], 20), be64(stack[3]), memArgs(m, stack[1], stack[2]))
+		},
 		[]api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI64, api.ValueTypeI32},
 		[]api.ValueType{api.ValueTypeI32},
 		func(m api.Module, stack []uint64, event evmEvent) {
@@ -515,6 +647,7 @@ func exportStaticCallContract(mb wazero.HostModuleBuilder, trace *StylusTrace, r
 
 func exportBlockBasefee(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "block_basefee",
+		noArgs,
 		[]api.ValueType{api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -527,6 +660,7 @@ func exportBlockBasefee(mb wazero.HostModuleBuilder, trace *StylusTrace, record 
 
 func exportChainid(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "chainid",
+		noArgs,
 		[]api.ValueType{}, []api.ValueType{api.ValueTypeI64},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			val := binary.BigEndian.Uint64(event.outs)
@@ -539,6 +673,7 @@ func exportChainid(mb wazero.HostModuleBuilder, trace *StylusTrace, record event
 
 func exportBlockCoinbase(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "block_coinbase",
+		noArgs,
 		[]api.ValueType{api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			mem := m.Memory()
@@ -551,6 +686,7 @@ func exportBlockCoinbase(mb wazero.HostModuleBuilder, trace *StylusTrace, record
 
 func exportBlockGasLimit(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "block_gas_limit",
+		noArgs,
 		[]api.ValueType{}, []api.ValueType{api.ValueTypeI64},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			val := binary.BigEndian.Uint64(event.outs)
@@ -563,6 +699,7 @@ func exportBlockGasLimit(mb wazero.HostModuleBuilder, trace *StylusTrace, record
 
 func exportBlockNumber(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "block_number",
+		noArgs,
 		[]api.ValueType{}, []api.ValueType{api.ValueTypeI64},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			val := binary.BigEndian.Uint64(event.outs)
@@ -575,6 +712,7 @@ func exportBlockNumber(mb wazero.HostModuleBuilder, trace *StylusTrace, record e
 
 func exportBlockTimestamp(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "block_timestamp",
+		noArgs,
 		[]api.ValueType{}, []api.ValueType{api.ValueTypeI64},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			val := binary.BigEndian.Uint64(event.outs)
@@ -587,6 +725,7 @@ func exportBlockTimestamp(mb wazero.HostModuleBuilder, trace *StylusTrace, recor
 
 func exportPayForMemoryGrow(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "pay_for_memory_grow",
+		payForMemoryGrowArgs,
 		[]api.ValueType{api.ValueTypeI32}, []api.ValueType{},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			_ = event
@@ -598,6 +737,7 @@ func exportPayForMemoryGrow(mb wazero.HostModuleBuilder, trace *StylusTrace, rec
 
 func exportEvmGasLeft(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "evm_gas_left",
+		noArgs,
 		[]api.ValueType{}, []api.ValueType{api.ValueTypeI64},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			val := binary.BigEndian.Uint64(event.outs)
@@ -610,6 +750,7 @@ func exportEvmGasLeft(mb wazero.HostModuleBuilder, trace *StylusTrace, record ev
 
 func exportEvmInkLeft(mb wazero.HostModuleBuilder, trace *StylusTrace, record eventSink) wazero.HostModuleBuilder {
 	return exportFunc(mb, trace, "evm_ink_left",
+		noArgs,
 		[]api.ValueType{}, []api.ValueType{api.ValueTypeI64},
 		func(m api.Module, stack []uint64, event evmEvent) {
 			val := binary.BigEndian.Uint64(event.outs)

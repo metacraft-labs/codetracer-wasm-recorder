@@ -517,56 +517,7 @@ func doRun(args []string, stdOut io.Writer, stdErr logging.Writer) int {
 	}
 
 	if stylusTracePath != "" {
-		// Every branch below used to report to stderr and fall through to
-		// `return 0`, so a Stylus run that read no argument, trapped in the
-		// entrypoint, or returned a value the EVM trace disagrees with still
-		// looked successful to a CI job, a shell `&&`, or a wrapping tool.
-		// A diagnostic nobody's exit status can see is not a failure report.
-		// Any of them now makes the run non-zero — after the trace has been
-		// flushed, so the partial recording is still there to debug.
-		stylusFailed := false
-
-		arg, err := stylusState.GetEntrypointArg()
-		if err != nil {
-			fmt.Fprintf(stdErr, "error reading stylus entrypoint argument: %v\n", err)
-			stylusFailed = true
-		}
-
-		// A module with no `user_entrypoint` is not a Stylus contract's
-		// module: most likely the crate's `export-abi` binary, built into
-		// the same folder as its cdylib. `ExportedFunction` answers nil
-		// for it, and calling that nil used to crash the process — a Go
-		// nil dereference that the trace writer's signal handling turned
-		// into "SIGSEGV: Illegal storage access" and exit 139.
-		entrypoint := module.ExportedFunction("user_entrypoint")
-		if entrypoint == nil {
-			fmt.Fprintf(stdErr, "error: %s exports no user_entrypoint, so it is not a Stylus "+
-				"contract's module (a crate's cdylib build exports it; its export-abi "+
-				"binary does not)\n", wasmFile)
-			stylusFailed = true
-		} else {
-			res, err := entrypoint.Call(ctx, arg)
-			if err != nil {
-				fmt.Fprintf(stdErr, "error executing stylus entrypoint: %v\n", err)
-				stylusFailed = true
-			}
-
-			retval, err := stylusState.GetReturnedValue()
-			if err != nil {
-				fmt.Fprintf(stdErr, "error reading stylus user returned result: %v\n", err)
-				stylusFailed = true
-			}
-
-			if len(res) != 1 || res[0] != retval {
-				fmt.Fprintf(stdErr, "error mismatched return result in trace and execution\n")
-				stylusFailed = true
-			}
-		}
-
-		if stylusFailed {
-			produceTrace(outDir, wasmFile, recorder, stdErr)
-			return 1
-		}
+		return finishStylusReplay(ctx, stylusState, module, outDir, wasmFile, recorder, stdErr)
 	}
 	// Without --stylus there is nothing left to call: instantiating the module
 	// already ran _start.
@@ -575,6 +526,103 @@ func doRun(args []string, stdOut io.Writer, stdErr logging.Writer) int {
 		return 1
 	}
 
+	return 0
+}
+
+// Exit statuses of a Stylus replay (`run --stylus`), beyond 0 for a
+// conforming replay. AGENTS.md, "Host-trace conformance", describes the
+// verdict and these statuses.
+const (
+	// exitStylusNonconforming: the replay did not consume the recorded
+	// host trace exactly — an unmatched call, unconsumed events, a trap, or
+	// a return value that differs — or the run could not write its trace
+	// or its verdict.
+	exitStylusNonconforming = 1
+
+	// exitStylusUnverified: the replay completed but compared no host call,
+	// so nothing shows the replayed program is the recorded one. Distinct
+	// from both success and divergence, so no caller can read it as either.
+	exitStylusUnverified = 3
+)
+
+// finishStylusReplay drives the Stylus entrypoint against the recorded host
+// trace, reaches the host-trace conformance verdict, and reports it on
+// stderr, in the verdict sidecar and in the exit status.
+//
+// Every failure branch used to report to stderr and fall through to
+// `return 0`, so a Stylus run that read no argument, trapped in the
+// entrypoint, or returned a value the EVM trace disagrees with still looked
+// successful to a CI job, a shell `&&`, or a wrapping tool. A diagnostic
+// nobody's exit status can see is not a failure report. The trace is
+// flushed on every path, so a partial recording is still there to debug.
+func finishStylusReplay(ctx context.Context, stylusState *stylus.StylusTrace, module api.Module,
+	outDir, wasmFile string, recorder tracewriter.TraceRecorder, stdErr logging.Writer,
+) int {
+	arg, err := stylusState.GetEntrypointArg()
+	if err != nil {
+		fmt.Fprintf(stdErr, "error reading stylus entrypoint argument: %v\n", err)
+	}
+
+	// A module with no `user_entrypoint` is not a Stylus contract's
+	// module: most likely the crate's `export-abi` binary, built into
+	// the same folder as its cdylib. `ExportedFunction` answers nil
+	// for it, and calling that nil used to crash the process — a Go
+	// nil dereference that the trace writer's signal handling turned
+	// into "SIGSEGV: Illegal storage access" and exit 139.
+	entrypoint := module.ExportedFunction("user_entrypoint")
+	if entrypoint == nil {
+		fmt.Fprintf(stdErr, "error: %s exports no user_entrypoint, so it is not a Stylus "+
+			"contract's module (a crate's cdylib build exports it; its export-abi "+
+			"binary does not)\n", wasmFile)
+		stylusState.Fail("no call: the module exports no user_entrypoint",
+			"the module is not a Stylus contract's module")
+	} else if err == nil {
+		res, callErr := entrypoint.Call(ctx, arg)
+		if callErr != nil {
+			fmt.Fprintf(stdErr, "error executing stylus entrypoint: %v\n", callErr)
+			// A no-op when the trap was a host-call mismatch: that
+			// failure was recorded first and is the cause.
+			stylusState.Fail(fmt.Sprintf("a trap: %v", callErr), "the entrypoint trapped")
+		}
+
+		retval, err := stylusState.GetReturnedValue()
+		if err != nil {
+			fmt.Fprintf(stdErr, "error reading stylus user returned result: %v\n", err)
+		}
+
+		if len(res) != 1 || res[0] != retval {
+			fmt.Fprintf(stdErr, "error mismatched return result in trace and execution\n")
+			stylusState.FailReturnedValue(retval, res)
+		}
+	}
+
+	report := stylusState.Finish()
+	fmt.Fprintln(stdErr, report.Summary())
+	if report.Failure != nil {
+		fmt.Fprintf(stdErr, "error: %v\n", report.Failure)
+	}
+
+	traceWritten := produceTrace(outDir, wasmFile, recorder, stdErr)
+
+	// The verdict sits beside the `.ct` whenever the run writes one, so the
+	// pipeline that publishes the trace reads the verdict from the same
+	// directory, and fills the trace's validation status from it.
+	verdictWritten := true
+	if outDir != "" && recorder != nil {
+		if err := report.WriteSidecar(outDir); err != nil {
+			fmt.Fprintf(stdErr, "error writing stylus host-trace conformance verdict: %v\n", err)
+			verdictWritten = false
+		}
+	}
+
+	switch {
+	case report.Verdict == stylus.VerdictNonconforming:
+		return exitStylusNonconforming
+	case !traceWritten || !verdictWritten:
+		return exitStylusNonconforming
+	case report.Verdict == stylus.VerdictUnverified:
+		return exitStylusUnverified
+	}
 	return 0
 }
 

@@ -133,6 +133,50 @@ The EVM trace is a JSON array consumed by `internal/stylus/stylus_trace.go`:
 Each event has: `name` (host function), `startInk`/`endInk` (gas metering), `args`
 (hex-encoded input bytes), `outs` (hex-encoded output bytes to inject into WASM memory).
 
+### Host-trace conformance — a hard failure, with a verdict
+
+A replay is about the deployed program only if the debug build made the host
+calls the deployed one made, so every replay checks that:
+
+* **Names and arguments are compared for every host call.** Each hook
+  reconstructs, from its own operands, the `args` byte string Nitro's tracer
+  records for that call
+  ([`user-host-trait/lib.rs`](https://github.com/OffchainLabs/nitro/blob/b72783f5a8cccaf59884d78a1b1c1c0a073fa631/crates/wasm-libraries/user-host-trait/lib.rs);
+  the layouts are listed above `noArgs` in `internal/stylus/stylus_funcs.go`)
+  and `StylusTrace.consume` compares it with the recorded event. The two
+  framing events, `user_entrypoint` and `user_returned`, are consumed by the
+  runner and their `args` are inputs, not compared.
+* **The first mismatch fails the replay**: an unmatched name or arguments, a
+  call past the end of the recording, recorded events left unconsumed at exit,
+  a trap, or a return value that differs. The error names the call index (the
+  0-based position in the recorded trace), the expected (recorded) call and the
+  actual (requested) one. Later failures never overwrite the first.
+* **The verdict** is `conforming` (at least one host call compared, all
+  matched, all events consumed), `nonconforming`, or `unverified` (the replay
+  completed but compared no host call — never reported as conforming). It is
+  printed on stderr as `stylus host-trace conformance: <verdict> (…)`, written
+  as `stylus-host-trace-conformance.json` beside the `.ct` when the run
+  records, and carried by the exit status: **0** conforming, **1**
+  nonconforming (or the trace/verdict could not be written), **3** unverified.
+  The sidecar's `validationStatus` maps the verdict onto the trace manifest's
+  `match` / `divergent` / `unchecked`.
+
+`pay_for_memory_grow` is the one hook whose recorded width differs from its
+operand's: the hostio takes a u32 page count, but Nitro's tracer narrows it to
+a u16 before recording it. The hook reconstructs the u32, and `argsMatch`
+accepts a 2-byte recording of the same value (or a 4-byte one by equality).
+`storage_flush_cache` records its flag as one byte, `0x01` for any non-zero
+operand. The coverage is
+`internal/stylus/stylus_conformance_test.go` and
+`cmd/wazero/stylus_conformance_test.go`, whose fixtures are compiled from
+`cmd/wazero/testdata/stylus/src/*.rs` during the run.
+
+`testdata/stylus/entrypoint_trace.json` recorded `write_result` with empty
+`args` until this check existed. Nitro records `write_result`'s args as the
+result bytes (`trace!("write_result", self, &*self.outs(), &[])`), and
+`entrypoint.wat` writes the four bytes `0xdeadbeef`, so the fixture now
+records those.
+
 ### Boundary-log replay (browser WASM) — `--boundary-log`
 
 A browser WASM recording is **not a trace**. Per
@@ -689,8 +733,10 @@ recording why it stays separate. **It stays separate**, for three reasons:
    tuples* recovered from an M35 boundary log. The Stylus EVM trace
    (`internal/stylus/stylus_trace.go`) is a list of `{name, startInk, endInk,
    args, outs}` records whose payloads are **hex byte strings**, not scalars,
-   and which are matched **by hook name** rather than by import index. Nothing
-   in a Stylus trace tells you the WASM-level argument tuple a hook received.
+   and which are matched **by hook name and argument bytes** rather than by
+   import index. Nothing in a Stylus trace tells you the WASM-level argument
+   tuple a hook received: the hooks reconstruct Nitro's byte encoding of their
+   operands to compare against it (see "Host-trace conformance" above).
 2. **The stubs do more than return values.** A generic stub asserts arguments
    and writes results onto the operand stack. A Stylus stub writes recorded
    bytes *into linear memory* at a pointer the guest passes

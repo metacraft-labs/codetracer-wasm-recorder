@@ -1,0 +1,4 @@
+[
+  {"name": "user_entrypoint", "startInk": 1000, "endInk": 1000, "args": "0x00000000", "outs": "0x"},
+  {"name": "user_returned", "startInk": 1000, "endInk": 1000, "args": "0x", "outs": "0x00000000"}
+]

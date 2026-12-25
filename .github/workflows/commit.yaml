@@ -78,6 +78,7 @@ jobs:
       - run: dev-exec make check
 
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: ${{ matrix.platform.arch }}, ${{ matrix.platform.name }}, Go-${{ matrix.go-version }}
     runs-on: ${{ matrix.platform.os }}
     strategy:
@@ -375,6 +376,7 @@ jobs:
   # This ensures that internal/integration_test/fuzz is runnable, and is not intended to
   # run full-length fuzzing while trying to find low-hanging frontend bugs.
   fuzz:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Minimal Fuzzing (${{ matrix.platform.name }}, ${{ matrix.platform.arch }})
     runs-on: ${{ matrix.platform.os }}
     strategy:

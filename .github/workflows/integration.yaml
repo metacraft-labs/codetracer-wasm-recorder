@@ -87,6 +87,7 @@ jobs:
           make build.zig zigroot=${{ env.ZIG_SOURCE }}
 
   zig:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: build_zig_test_binary
     name: Zig (${{ matrix.os.name }}, ${{ matrix.os.arch }})
     runs-on: ${{ matrix.os.version }}
@@ -244,6 +245,7 @@ jobs:
           dev-exec make -C ${{ env.STDLIB_TESTS }} build.tinygo
 
   tinygo:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: build_tinygo_test_binary
     name: TinyGo (${{ matrix.os.name }}, ${{ matrix.os.arch }})
     runs-on: ${{ matrix.os.version }}
@@ -336,6 +338,7 @@ jobs:
           dev-exec go -C ${{ env.STDLIB_TESTS }} test -bench='BenchmarkTinyGo' -timeout=20m -benchtime=1x
 
   wasi-testsuite:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: wasi-testsuite
     runs-on: ${{ matrix.os }}
     strategy:
@@ -469,6 +472,7 @@ jobs:
           fi
 
   go_tests:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Due to the embedding of the GOROOT of the building env(https://github.com/golang/go/blob/3c59639b902fada0a2e5a6a35bafd10fc9183b89/src/os/os_test.go#L112),
     # we have to build and cache on each OS unlike others in this file.
     name: Go-${{ matrix.go-version }} (${{ matrix.os.name }}, ${{ matrix.os.arch }})
@@ -582,6 +586,7 @@ jobs:
           dev-exec go -C ${{ env.STDLIB_TESTS }} test -bench='BenchmarkWasip1' -timeout=20m -benchtime=1x
 
   libsodium:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: libsodium (${{ matrix.os.name }}, ${{ matrix.os.arch }})
     runs-on: ${{ matrix.os.version }}
     strategy:

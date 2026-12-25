@@ -30,6 +30,7 @@ concurrency:
 
 jobs:
   lint-and-test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Lint and test (${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -86,6 +87,7 @@ jobs:
         run: dev-exec just test
 
   nix-build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify nix flake packages build (${{ matrix.runner }})
     strategy:
       fail-fast: false

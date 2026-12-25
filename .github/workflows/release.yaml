@@ -12,11 +12,14 @@ on:
 
 # LOCAL DIVERGENCE from upstream wazero: Go comes from this repository's dev
 # environment (setup-dev-env + `dev-exec`), not from actions/setup-go, and the
-# macOS leg runs on the self-hosted Apple-silicon pool. `pre_release` runs on
-# Windows (WiX and osslsigncode), where there is no Nix: the repro dev env
-# stands in for the dev shell there but takes `go` from PATH, so that job alone
-# keeps upstream's actions/setup-go and then checks that `dev-exec go` is
-# GO_VERSION. Re-apply on any re-vendor.
+# macOS leg runs on the self-hosted Apple-silicon pool. `pre_release` and
+# `sign` run on Windows (WiX and osslsigncode), where there is no Nix: the repro
+# dev env stands in for the dev shell there but takes `go` from PATH, so those
+# jobs alone keep upstream's actions/setup-go, and `pre_release` checks that
+# `dev-exec go` is GO_VERSION. Signing runs apart from the build and only for
+# releases: `pre_release` builds with the repository's self-signed test
+# certificate and names no secret; `sign` re-makes the Windows archives with the
+# release certificate on a tag push. Re-apply on any re-vendor.
 env: # Update this prior to requiring a higher minor version in go.mod
   GO_VERSION: "1.24"
 
@@ -34,19 +37,14 @@ jobs:
     name: Pre-release build
     # This only runs on Windows so that we can simplify the installation of necessary toolchain to build artifacts.
     runs-on: windows-2022
+    # This job references no secret: it runs for pull requests too.
+    permissions:
+      contents: read
     # This allows us to test in the following job regardless of the event (tag or not).
     outputs:
       VERSION: ${{ steps.output-version.outputs.VERSION }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       # On Windows the repro dev env takes `go` from PATH (repro.nim,
       # "Platforms"): reprobuild's Go package carries no Windows archive of the
@@ -54,19 +52,18 @@ jobs:
       # puts this job's Go on PATH, as upstream does, and the check after the dev
       # env verifies that `dev-exec go` resolves exactly that Go.
       - name: Setup Go ${{ env.GO_VERSION }} (Windows)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5.6.0
         with:
           cache: false
           go-version: ${{ env.GO_VERSION }}
 
       # Windows has no Nix: the repro dev env stands in for the dev shell.
+      # Pinned by full commit, and given no GitHub token and no App key: the
+      # siblings it clones (.github/sibling-repos) answer an anonymous read.
       - name: Setup dev env (Windows)
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@d845b0276a2bbaa427940a9dae1750640213f142
         with:
           env-flavor: reprobuild
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Check the dev env's Go is GO_VERSION
         # Captured, not piped through `tee /dev/stderr`: Git for Windows
@@ -77,7 +74,7 @@ jobs:
           printf '%s\n' "$go_version"
           grep -q -- " go${GO_VERSION}[. ]" <<<"$go_version"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -95,16 +92,6 @@ jobs:
           choco install osslsigncode -y
           choco install zip -y
 
-      - name: Download Windows code signing certificate
-        env:
-          WINDOWS_CODESIGN_P12_BASE64: ${{ secrets.WINDOWS_CODESIGN_P12_BASE64 }}
-        run: | # On the fork PRs, our org secret is not visible.
-          if [ $WINDOWS_CODESIGN_P12_BASE64 ]; then
-            echo $WINDOWS_CODESIGN_P12_BASE64 | base64 --decode > windows-certificate.p12
-            echo "WINDOWS_CODESIGN_P12=windows-certificate.p12" >> $GITHUB_ENV
-          fi
-        shell: bash
-
       - name: Make artifacts (test)
         if: github.event_name != 'push' || !contains(github.ref, 'refs/tags/')
         # LOCAL DIVERGENCE from upstream wazero (see the NOTE above `Create
@@ -115,12 +102,8 @@ jobs:
         # expansion bash cannot re-parse as syntax. Re-apply this on any
         # re-vendor -- upstream main still splices these.
         env:
-          CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
           HEAD_SHA: ${{ github.sha }}
-        run: | # On the fork PRs, our org secret is not visible. We unset the required env so that `make dist` uses default self-signed cert.
-          if [ $WINDOWS_CODESIGN_P12 ]; then
-            export WINDOWS_CODESIGN_PASSWORD="$CODESIGN_PASSWORD"
-          fi
+        run: | # `make dist` signs with the Makefile's default self-signed test certificate.
           VERSION="$HEAD_SHA"
           # Quoted because VERSION now holds a value of unknown content
           # rather than the expression literal actionlint had already
@@ -134,12 +117,15 @@ jobs:
 
       - name: Make artifacts
         # Triggers only on tag creation.
-        if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
-        env:
-          WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         run: | # Note: MSI_VERSION requires . as a separator and admits only numbers, so replace "-[a-z]*" in the tag with ".".
           VERSION=${GITHUB_REF#refs/tags/v}
           MSI_VERSION=${VERSION//-[a-z]*./.}
+          # Keep the Windows executable as built, before `make dist` signs it
+          # with the test certificate: the `sign` job signs this copy.
+          dev-exec make build/wazero_windows_amd64/wazero.exe VERSION=$VERSION MSI_VERSION=$MSI_VERSION
+          mkdir -p unsigned
+          cp build/wazero_windows_amd64/wazero.exe unsigned/wazero.exe
           dev-exec make dist VERSION=$VERSION MSI_VERSION=$MSI_VERSION
           echo "VERSION=${VERSION}" >> $GITHUB_ENV
         shell: bash
@@ -155,7 +141,9 @@ jobs:
       # Downside of this is that, we pressure the cache capacity set per repository. We delete all caches created
       # on PRs on close. See .github/workflows/clear_cache.yaml. On main branch, in any way this cache will be deleted
       # in 7 days, also this at most a few MB, so this won't be an issue.
-      - uses: actions/cache@v4
+      # On a tag push the `sign` job writes this cache instead, holding the signed files.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
         id: cache
         with:
           # Use share the cache containing archives across OSes.
@@ -165,9 +153,98 @@ jobs:
           path:
             dist/
 
+      # The files the `sign` job takes: the archives, and the Windows executable before signing.
+      - name: Upload the files to sign
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: release-unsigned
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            dist/
+            unsigned/wazero.exe
+
+  # sign re-makes the Windows archives (.zip and .msi) with the release certificate. It runs only for a tag push.
+  sign:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: pre_release
+    name: Sign Windows artifacts
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - name: Setup Go ${{ env.GO_VERSION }} (Windows)
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5.6.0
+        with:
+          cache: false
+          go-version: ${{ env.GO_VERSION }}
+
+      # Pinned by full commit, and given no GitHub token and no App key, as in pre_release.
+      - name: Setup dev env (Windows)
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@d845b0276a2bbaa427940a9dae1750640213f142
+        with:
+          env-flavor: reprobuild
+
+      - name: "Install osslsigncode, infozip; setup wix"
+        run: |
+          # Find "C:\Program Files (x86)\WiX Toolset <version>\"
+          WIXDIR=`ls '/c/Program Files (x86)'|grep WiX`
+          WIXBIN="C:\\Program Files (x86)\\$WIXDIR\\bin"
+          echo WIXBIN=$WIXBIN
+          echo $WIXBIN >> $GITHUB_PATH
+          choco install osslsigncode -y
+          choco install zip -y
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-unsigned
+
+      # The executable is put back unsigned, so `make` signs it again; the
+      # archives that hold it, and the checksums, are made again.
+      - name: Put back the unsigned executable
+        env:
+          VERSION: ${{ needs.pre_release.outputs.VERSION }}
+        run: |
+          mkdir -p build/wazero_windows_amd64
+          mv unsigned/wazero.exe build/wazero_windows_amd64/wazero.exe
+          rm -f "dist/wazero_${VERSION}_windows_amd64.zip" "dist/wazero_${VERSION}_windows_amd64.msi" "dist/wazero_${VERSION}_checksums.txt"
+
+      - name: Sign and re-make the Windows archives
+        env:
+          VERSION: ${{ needs.pre_release.outputs.VERSION }}
+          WINDOWS_CODESIGN_P12_BASE64: ${{ secrets.WINDOWS_CODESIGN_P12_BASE64 }}
+          WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+        run: | # Note: MSI_VERSION requires . as a separator and admits only numbers, so replace "-[a-z]*" in the tag with ".".
+          if [ -z "$WINDOWS_CODESIGN_P12_BASE64" ] || [ -z "$WINDOWS_CODESIGN_PASSWORD" ]; then
+            echo "::error::the release signing certificate is not available to this run"
+            exit 1
+          fi
+          printf '%s' "$WINDOWS_CODESIGN_P12_BASE64" | base64 --decode > windows-certificate.p12
+          export WINDOWS_CODESIGN_P12=windows-certificate.p12
+          MSI_VERSION=${VERSION//-[a-z]*./.}
+          status=0
+          dev-exec make "dist/wazero_${VERSION}_windows_amd64.zip" "dist/wazero_${VERSION}_windows_amd64.msi" \
+            "dist/wazero_${VERSION}_checksums.txt" VERSION="$VERSION" MSI_VERSION="$MSI_VERSION" || status=$?
+          rm -f windows-certificate.p12
+          exit "$status"
+        shell: bash
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: cache
+        with:
+          enableCrossOsArchive: true
+          key: release-artifacts-${{ github.run_id }}
+          path:
+            dist/
+
   # pre_release_test tests the artifacts built by pre_release in the OS dependent way.
   pre_release_test:
-    needs: pre_release
+    needs: [pre_release, sign]
+    # sign is skipped except on a tag push; this job tests the signed files when it ran.
+    if: ${{ !cancelled() && needs.pre_release.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
     name: Pre-release test (${{ join(matrix.os, '-') }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -179,9 +256,9 @@ jobs:
           - windows-2022
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         id: cache
         with:
           # We need this cache to run tests.

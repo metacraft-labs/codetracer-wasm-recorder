@@ -95,12 +95,14 @@ func attachSnapshotsTo(t *testing.T, containerPath string) {
 // namespaces attached and one without, and both are read back. The snapshot
 // namespaces must change nothing about the trace the container holds.
 //
-// When `ct-print` is available the comparison is made through it as well —
-// that is a reader written in a different language, by a different
-// implementation of the CTFS format, and its indifference to the extra
-// namespaces is the strongest available evidence that they are additive. Its
-// absence weakens the test but does not hollow it out: the container-level
-// comparison below runs unconditionally.
+// The comparison is made through `ct-print` as well — that is a reader
+// written in a different language, by a different implementation of the CTFS
+// format, and its indifference to the extra namespaces is the strongest
+// available evidence that they are additive. The container-level comparison
+// runs first. When `ct-print` is missing the test then SKIPS, the one
+// audit-approved skip of these tests, rather than passing on half of its
+// evidence: a pass would look the same as a run that compared both readers,
+// and `just test` (gotestcensus -no-skips) turns the skip into a failure.
 func TestOpenBuildToleratesSnapshotNamespaces(t *testing.T) {
 	require.False(t, snapshotsAvailable,
 		"this test asserts the OPEN build's behaviour; build without -tags ctsnapshots")
@@ -139,9 +141,10 @@ func TestOpenBuildToleratesSnapshotNamespaces(t *testing.T) {
 	// Cross-implementation check through ct-print.
 	ctPrint := ctPrintPath(t)
 	if _, err := os.Stat(ctPrint); err != nil {
-		t.Logf("ct-print not found at %s — the cross-implementation half of this "+
-			"test did not run; the container-level comparison above did", ctPrint)
-		return
+		t.Skipf("SKIP: ct-print not found at %s — only available within the "+
+			"metacraft workspace where codetracer-trace-format-nim is a sibling. "+
+			"The container-level comparison above passed; the cross-implementation "+
+			"half did not run.", ctPrint)
 	}
 	dump := func(path string) []byte {
 		out, err := exec.Command(ctPrint, "--full", "--strip-paths", path).CombinedOutput()

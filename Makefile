@@ -183,9 +183,15 @@ build.spectest.threads:
 		wast2json --enable-threads --debug-names $$f; \
 	done
 
-.PHONY: test
-test:
+.PHONY: test test.main test.submodules
+test: test.main test.submodules
+
+test.main:
 	@go test $(go_test_options) ./...
+
+# The two nested modules `./...` does not reach. `just test` runs the main
+# module through gotestcensus and then this target.
+test.submodules:
 	@cd internal/version/testdata && go test $(go_test_options) ./...
 	@cd internal/integration_test/fuzz/wazerolib && CGO_ENABLED=0 WASM_BINARY_PATH=testdata/test.wasm go test ./...
 

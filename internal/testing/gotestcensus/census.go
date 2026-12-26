@@ -112,6 +112,19 @@ type expectations struct {
 	// fails the census: `go test` reports it as "ok" after printing
 	// "testing: warning: no tests to run".
 	allowNoTests []string
+	// requiredTests are top-level tests that must run and pass, alongside
+	// any others. Unlike exactTests it does not fix the whole set, which is
+	// what a census over a wide pattern such as ./... needs: the tests that
+	// carry a claim are named, and the rest may come and go. A name is
+	// matched in every package; it must run in at least one, and pass in
+	// every package that runs it.
+	requiredTests []string
+	// noSkipPackages names packages in which no top-level test may skip, and
+	// which must run tests. It is for a package whose skips are an
+	// environment fact the caller has made sure of (a sibling tool built
+	// before the run): there a skip means the run did not test what it
+	// exists to test, while `go test` still reports the package "ok".
+	noSkipPackages []string
 }
 
 // check returns every way the census falls short of want, or nil.
@@ -133,6 +146,39 @@ func (c *census) check(want expectations) []string {
 	}
 	if passed < want.minPassed {
 		problems = append(problems, fmt.Sprintf("%d top-level tests passed, at least %d must", passed, want.minPassed))
+	}
+	for _, name := range want.noSkipPackages {
+		p, ok := c.Packages[name]
+		switch {
+		case !ok:
+			problems = append(problems, fmt.Sprintf("package %s must run without skips but did not run", name))
+		case p.Outcome == "skip":
+			problems = append(problems, fmt.Sprintf("package %s must run without skips but was skipped (no test files?)", name))
+		}
+		if !ok {
+			continue
+		}
+		for _, test := range sortedKeys(p.Tests) {
+			if p.Tests[test] == "skip" {
+				problems = append(problems, fmt.Sprintf("test %s in package %s was skipped; that package must run without skips", test, name))
+			}
+		}
+	}
+	for _, test := range want.requiredTests {
+		found := false
+		for _, name := range c.sortedPackages() {
+			action, ok := c.Packages[name].Tests[test]
+			if !ok {
+				continue
+			}
+			found = true
+			if action != "pass" {
+				problems = append(problems, fmt.Sprintf("required test %s did not pass in package %s (%s)", test, name, action))
+			}
+		}
+		if !found {
+			problems = append(problems, fmt.Sprintf("required test %s did not run", test))
+		}
 	}
 	if len(want.exactTests) > 0 {
 		for _, test := range want.exactTests {

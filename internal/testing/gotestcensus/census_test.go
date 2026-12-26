@@ -120,6 +120,101 @@ func TestExactExpectations(t *testing.T) {
 	}
 }
 
+// The events of a second package, r, whose TestTwo passes, so a name can be
+// run in two packages with different results.
+const (
+	rStart   = `{"Action":"start","Package":"r"}`
+	rPassTwo = `{"Action":"pass","Package":"r","Test":"TestTwo"}`
+	rPass    = `{"Action":"pass","Package":"r"}`
+)
+
+func TestRequiredTests(t *testing.T) {
+	tests := []struct {
+		name    string
+		events  []string
+		require []string
+		want    []string
+	}{
+		{
+			// The control: the required test passed, and another test that is
+			// not named ran too, which -require (unlike -expect) allows.
+			name:    "the required test passed among others",
+			events:  []string{pkgStart, passOne, passTwo, pkgPass},
+			require: []string{"TestOne"},
+		},
+		{
+			name:    "a required test did not run",
+			events:  []string{pkgStart, passOne, pkgPass},
+			require: []string{"TestOne", "TestTwo"},
+			want:    []string{"required test TestTwo did not run"},
+		},
+		{
+			name:    "a required test was skipped",
+			events:  []string{pkgStart, passOne, skipTwo, pkgPass},
+			require: []string{"TestTwo"},
+			want:    []string{"required test TestTwo did not pass in package p (skip)"},
+		},
+		{
+			// A pass of the same name in another package does not hide the skip.
+			name:    "a required test passed in one package and was skipped in another",
+			events:  []string{pkgStart, passOne, skipTwo, pkgPass, rStart, rPassTwo, rPass},
+			require: []string{"TestTwo"},
+			want:    []string{"required test TestTwo did not pass in package p (skip)"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := censusOf(t, stream(tc.events...))
+			require.Equal(t, tc.want, c.check(expectations{requiredTests: tc.require, minPassed: 1}))
+		})
+	}
+}
+
+func TestNoSkipPackages(t *testing.T) {
+	tests := []struct {
+		name    string
+		events  []string
+		noSkips []string
+		want    []string
+	}{
+		{
+			// The control: the same skip passes the census when the package is
+			// not named, which is what `go test` itself does.
+			name:   "a skip in a package that is not named",
+			events: []string{pkgStart, passOne, skipTwo, pkgPass},
+		},
+		{
+			name:    "every test of the named package passed",
+			events:  []string{pkgStart, passOne, passTwo, pkgPass},
+			noSkips: []string{"p"},
+		},
+		{
+			name:    "a test of the named package was skipped",
+			events:  []string{pkgStart, passOne, skipTwo, pkgPass},
+			noSkips: []string{"p"},
+			want:    []string{"test TestTwo in package p was skipped; that package must run without skips"},
+		},
+		{
+			name:    "the named package did not run",
+			events:  []string{pkgStart, passOne, pkgPass},
+			noSkips: []string{"absent"},
+			want:    []string{"package absent must run without skips but did not run"},
+		},
+		{
+			name:    "the named package has no test files",
+			events:  []string{pkgStart, passOne, pkgPass, noFiles, noFilesOK},
+			noSkips: []string{"q"},
+			want:    []string{"package q must run without skips but was skipped (no test files?)"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := censusOf(t, stream(tc.events...))
+			require.Equal(t, tc.want, c.check(expectations{noSkipPackages: tc.noSkips, minPassed: 1}))
+		})
+	}
+}
+
 func TestRunRefusesACommandWithoutJSON(t *testing.T) {
 	var stderr bytes.Buffer
 	require.Equal(t, 2, run([]string{"--", "go", "test", "./..."}, &bytes.Buffer{}, &stderr))
@@ -142,6 +237,9 @@ func TestCensusOverARealGoTest(t *testing.T) {
 	write("a/a_test.go", "package a\n\nimport \"testing\"\n\n"+
 		"func TestOne(t *testing.T) {}\n\nfunc TestTwo(t *testing.T) {}\n")
 	write("empty/empty.go", "package empty\n")
+	write("skips/skips.go", "package skips\n")
+	write("skips/skips_test.go", "package skips\n\nimport \"testing\"\n\n"+
+		"func TestRuns(t *testing.T) {}\n\nfunc TestSkips(t *testing.T) { t.Skip(\"a tool is missing\") }\n")
 	write("bench/bench.go", "package bench\n")
 	write("bench/bench_test.go", "package bench\n\nimport \"testing\"\n\n"+
 		"func BenchmarkNothing(b *testing.B) {}\n")
@@ -193,6 +291,28 @@ func TestCensusOverARealGoTest(t *testing.T) {
 		status, log = runCensus("-allow-no-tests", "example.com/census/bench",
 			"--", goExe, "-C", module, "test", "-json", "-count=1", "./...")
 		require.Equal(t, 0, status, log)
+	})
+
+	t.Run("a skipped test in a package that must not skip", func(t *testing.T) {
+		// The control first: `go test` and a plain census both accept the skip.
+		status, log := runCensus("--", goExe, "-C", module, "test", "-json", "-count=1", "./skips")
+		require.Equal(t, 0, status, log)
+		require.Contains(t, log, "--- SKIP: TestSkips")
+		status, log = runCensus("-no-skips", "example.com/census/skips",
+			"--", goExe, "-C", module, "test", "-json", "-count=1", "./skips")
+		require.Equal(t, 1, status, log)
+		require.Contains(t, log, "test TestSkips in package example.com/census/skips was skipped")
+	})
+
+	t.Run("a required test", func(t *testing.T) {
+		status, log := runCensus("-require", "TestOne", "--", goExe, "-C", module, "test", "-json", "-count=1", "./a", "./skips")
+		require.Equal(t, 0, status, log)
+		status, log = runCensus("-require", "TestSkips", "--", goExe, "-C", module, "test", "-json", "-count=1", "./a", "./skips")
+		require.Equal(t, 1, status, log)
+		require.Contains(t, log, "required test TestSkips did not pass in package example.com/census/skips (skip)")
+		status, log = runCensus("-require", "TestGone", "--", goExe, "-C", module, "test", "-json", "-count=1", "./a")
+		require.Equal(t, 1, status, log)
+		require.Contains(t, log, "required test TestGone did not run")
 	})
 
 	t.Run("a failing command", func(t *testing.T) {

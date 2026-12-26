@@ -8,8 +8,9 @@
 // catch. gotestcensus reads the event stream (https://pkg.go.dev/cmd/test2json)
 // and checks it against stated expectations. Usage:
 //
-//	gotestcensus [-result FILE] [-expect TEST]... [-min-passed N] \
-//	    [-allow-no-tests PKG]... -- go test -json [flags] [packages]
+//	gotestcensus [-result FILE] [-expect TEST]... [-require TEST]... \
+//	    [-no-skips PKG]... [-min-passed N] [-allow-no-tests PKG]... \
+//	    -- go test -json [flags] [packages]
 //
 // The checks:
 //
@@ -18,7 +19,11 @@
 //   - a package whose test binary ran must have run a test, unless it is
 //     named by -allow-no-tests;
 //   - when -expect is given, the top-level tests that ran must be exactly the
-//     expected ones, and every one must pass.
+//     expected ones, and every one must pass;
+//   - every -require test must run, and pass in each package that runs it;
+//     other tests may run too, so it suits a census over ./...;
+//   - a -no-skips package must run tests, and none of its top-level tests
+//     may skip. `go test` reports a package whose tests all skipped as "ok".
 //
 // The test output is written to stdout as `go test -v` would print it, so
 // the log names every test and its outcome. -result names a file that is
@@ -63,8 +68,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	result := flags.String("result", "", "file to write the census to when every check holds")
 	minPassed := flags.Int("min-passed", 1, "least number of top-level tests that must pass")
-	var expect, allowNoTests listFlag
+	var expect, required, noSkips, allowNoTests listFlag
 	flags.Var(&expect, "expect", "a top-level test that must run and pass; when given, the complete set (repeatable)")
+	flags.Var(&required, "require", "a top-level test that must run and pass; others may run too (repeatable)")
+	flags.Var(&noSkips, "no-skips", "a package that must run tests and in which no top-level test may skip (repeatable)")
 	flags.Var(&allowNoTests, "allow-no-tests", "a package that may pass without running a test (repeatable)")
 	if err := flags.Parse(args); err != nil {
 		return 2
@@ -101,7 +108,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return status
 	}
 
-	problems := c.check(expectations{exactTests: expect, minPassed: *minPassed, allowNoTests: allowNoTests})
+	problems := c.check(expectations{exactTests: expect, minPassed: *minPassed, allowNoTests: allowNoTests,
+		requiredTests: required, noSkipPackages: noSkips})
 	if len(problems) > 0 {
 		for _, p := range problems {
 			fmt.Fprintf(stderr, "gotestcensus: %s\n", p)

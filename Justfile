@@ -4,6 +4,38 @@ default:
 alias t := test
 alias fmt := format
 
+# The census `just test` holds the main module's suite to (see the `test`
+# recipe). The packages whose skips fail the run: the recorder CLI, where the
+# golden, boundary-log and Stylus replay tests live, and the Stylus host-hook
+# harness. The required tests: the golden suite and the Stylus host-trace
+# tests, the ones the recorder's support claims rest on. The two packages
+# allowed to run no test hold only benchmarks (`go list` finds no Test,
+# Example or Fuzz function in their test files).
+census_module := "github.com/tetratelabs/wazero"
+census_args := "-allow-no-tests " + census_module + "/internal/integration_test/libsodium" + \
+    " -allow-no-tests " + census_module + "/internal/integration_test/stdlibs" + \
+    " -no-skips " + census_module + "/cmd/wazero" + \
+    " -no-skips " + census_module + "/internal/stylus" + \
+    " -require TestRecorderGoldenControlFlow" + \
+    " -require TestRecorderGoldenNestedCalls" + \
+    " -require TestRecorderGoldenCollections" + \
+    " -require TestRecorderGoldenPanicPath" + \
+    " -require TestRecorderColumnAwareSteps" + \
+    " -require TestRecorderColumnAwareMultipleStatementsPerLine" + \
+    " -require TestRecorderGoldenFixturesBuild" + \
+    " -require TestASubstitutedBinaryFailsHostTraceConformance" + \
+    " -require TestAReplayWithNothingToCompareIsNotReportedAsConforming" + \
+    " -require TestVerifyStylusReplayStillPasses" + \
+    " -require TestVerifyStylusWithoutOutDirDoesNotPanic" + \
+    " -require TestVerifyStylusEntrypointFailureExitsNonZero" + \
+    " -require TestVerifyStylusModuleWithoutEntrypointIsRefused" + \
+    " -require TestInstantiateReportsWhyAnEventIsNotAnObject" + \
+    " -require TestAHostCallWithTheSameNameAndDifferentArgumentsFailsConformance" + \
+    " -require TestPayForMemoryGrowMatchesBothRecordedWidthsByValue" + \
+    " -require TestStorageFlushCacheRecordsItsFlagAsABoolean" + \
+    " -require TestUnconsumedEventsAtExitFailConformance" + \
+    " -require TestAReplayThatComparesNothingIsUnverified"
+
 # Build wazero binary (the OPEN artifact)
 build:
     go build -o wazero ./cmd/wazero
@@ -36,11 +68,23 @@ test-snapshots:
 # Both build variants, tested.
 test-all-variants: test test-snapshots
 
-# Run all Go tests (delegates to Makefile), then the shell checks that do
-# not belong in `go test`: the dev shell's trace-writer link, and the
-# spec/libsodium download recipes under a GitHub contents-API rate limit.
+# Run all Go tests, then the shell checks that do not belong in `go test`:
+# the dev shell's trace-writer link, and the spec/libsodium download recipes
+# under a GitHub contents-API rate limit.
+#
+# The main module's suite runs through `internal/testing/gotestcensus`,
+# because `go test ./...` reports "ok" for a package whose tests all
+# skipped. The golden and Stylus tests skip when `ct-print` is missing (the
+# one audit-approved skip, for checkouts outside the workspace), so a run
+# that lost `ct-print` would pass while testing none of them. Here a skip in
+# those packages fails the run, and the tests that carry the recorder's
+# claims are required by name, so deleting or renaming one fails it too.
+# `make test` (the upstream wazero workflow's entry, which builds no
+# `ct-print`) keeps plain `go test`.
 test:
-    make test
+    go run ./internal/testing/gotestcensus {{ census_args }} \
+        -- go test -json -timeout 300s ./...
+    make test.submodules
     just test-detect-trace-format
     just test-download-without-anon-api
 

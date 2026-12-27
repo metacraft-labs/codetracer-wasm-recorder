@@ -67,6 +67,8 @@ jobs:
   reprobuild:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: choose-linux-arm64
+    permissions:
+      contents: read
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
       fail-fast: false
@@ -91,30 +93,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Mint a GitHub App installation token via the CI Token Provider
-      # app so the reprobuild flake/sibling steps can clone private
-      # metacraft-labs repos (codetracer-native-recorder, runquota,
-      # repo-workspaces, etc.) and so the workspace-lock checkout below
-      # can read metacraft-manifests.  GitHub free plan restricts
-      # org-level secrets with visibility ALL from being readable in
-      # private repos, so we mint per-run tokens from the app secrets
-      # stored at repo level (CI_TOKEN_PROVIDER_APP_ID +
-      # CI_TOKEN_PROVIDER_PRIVATE_KEY).
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup dev env (reprobuild flavor)
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
-          gh-token: ${{ steps.ci_token.outputs.token }}
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # The job's own token, which can only read: every repository the job
+          # reads is public.
+          gh-token: ${{ github.token }}
 
       - name: repro build
         # Builds the conventional `default` collection declared in
@@ -181,8 +166,10 @@ jobs:
           retention-days: 1
           if-no-files-found: warn
 
+      # Only our own runners get the artifact store's keys. On a GitHub-hosted
+      # runner the workflow artifact above is the only copy of the logs.
       - name: Mirror test logs to S3 (non-blocking)
-        if: failure()
+        if: failure() && runner.environment == 'self-hosted'
         continue-on-error: true
         uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
         with:
@@ -195,7 +182,7 @@ jobs:
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
 
       - name: Mirror reprobuild logs to S3 (non-blocking)
-        if: failure()
+        if: failure() && runner.environment == 'self-hosted'
         continue-on-error: true
         uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
         with:

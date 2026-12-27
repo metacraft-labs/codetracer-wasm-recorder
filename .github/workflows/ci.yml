@@ -29,14 +29,33 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Linux arm64 jobs run on GitHub's own ARM runners, which are free for a
+  # public repository. The called workflow makes the choice, with our runners
+  # as the fallback.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   lint-and-test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    name: Lint and test (${{ matrix.runner }})
+    needs: choose-linux-arm64
+    name: Lint and test (${{ matrix.host }})
     strategy:
       fail-fast: false
       matrix:
-        runner: [eph-linux-x64, eph-linux-arm64, eph-macos-arm64]
-    runs-on: ${{ matrix.runner == 'eph-linux-x64' && fromJSON('["self-hosted","linux","x64"]') || matrix.runner }}
+        include:
+          - host: linux-x64
+            runner: [self-hosted, linux, x64]
+          - host: linux-arm64
+            # no `runner`: choose-linux-arm64 names it
+          - host: macos-arm64
+            runner: [self-hosted, macos, arm64]
+    runs-on: ${{ matrix.runner || fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
 
     steps:
       - name: Checkout
@@ -88,12 +107,19 @@ jobs:
 
   nix-build:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    name: Verify nix flake packages build (${{ matrix.runner }})
+    needs: choose-linux-arm64
+    name: Verify nix flake packages build (${{ matrix.host }})
     strategy:
       fail-fast: false
       matrix:
-        runner: [eph-linux-x64, eph-linux-arm64, eph-macos-arm64]
-    runs-on: ${{ matrix.runner == 'eph-linux-x64' && fromJSON('["self-hosted","linux","x64"]') || matrix.runner }}
+        include:
+          - host: linux-x64
+            runner: [self-hosted, linux, x64]
+          - host: linux-arm64
+            # no `runner`: choose-linux-arm64 names it
+          - host: macos-arm64
+            runner: [self-hosted, macos, arm64]
+    runs-on: ${{ matrix.runner || fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
     steps:
       - uses: actions/checkout@v5
 

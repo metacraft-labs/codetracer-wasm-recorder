@@ -24,6 +24,7 @@ type wideValue struct {
 	BHex     string `json:"b_hex"`
 	Negative bool   `json:"negative"`
 	R        string `json:"r"`
+	Text     string `json:"text"`
 	TypeID   int64  `json:"type_id"`
 }
 

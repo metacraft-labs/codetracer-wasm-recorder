@@ -40,6 +40,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -762,8 +764,8 @@ func (w *CtfsTraceWriter) replayEvent(handle C.trace_writer_t, event ctfsBuffere
 // `trace_writer_register_call_arg`, which takes the value as a CBOR blob.
 // Scalars keep their kind (Int / BigInt / Float / Bool / String / None) and the type
 // name `replayValueRecord` gives the same value as a variable; any other
-// kind is staged as Raw with its `%v` representation (`replayValueRecord`
-// also folds most compound values to Raw). An argument that cannot be
+// kind is staged as Raw with its text (valueText), as `replayValueRecord`
+// records it, and one that is not available as Error. An argument that cannot be
 // encoded is reported on stderr and left out of the call record; it is
 // still registered as a step variable by the caller.
 func (w *CtfsTraceWriter) stageCallArg(handle C.trace_writer_t, fvr tracetypes.FullValueRecord) {
@@ -818,8 +820,11 @@ func (w *CtfsTraceWriter) stageCallArg(handle C.trace_writer_t, fvr tracetypes.F
 		}
 	case tracetypes.NilValueRecord:
 		rc = C.ct_value_write_none_typed(enc, typeId(C.int(C.FFI_TYPE_NONE), "None"))
+	case tracetypes.ErrorValueRecord:
+		rc = w.writeError(enc, handle, v)
 	default:
-		rc = writeRaw(C.int(C.FFI_TYPE_RAW), "unknown", fmt.Sprintf("%v", v))
+		kind, typeName := w.compoundType(v)
+		rc = writeRaw(kind, typeName, w.valueText(v))
 	}
 	if rc != 0 {
 		fmt.Fprintf(os.Stderr, "codetracer: cannot encode call argument %q: %s\n",
@@ -842,14 +847,9 @@ func (w *CtfsTraceWriter) replayVariableValue(handle C.trace_writer_t, fvr trace
 
 // replayValueRecord replays a single ValueRecord as a variable registration
 // through the FFI.  The Nim FFI's `trace_writer_register_variable_int` /
-// `_raw` entry points cover scalar kinds; compound kinds (Struct, Sequence,
-// Tuple, Reference) are folded down to a `_raw` representation.
-//
-// A future strengthening pass should switch to the FFI's CBOR encoder
-// (`ct_value_encoder_*` + `trace_writer_register_variable_cbor`) so the
-// compound shapes survive the round-trip.  The current implementation
-// matches what `ct-print --full` is willing to surface for the wasm
-// recorder's existing event stream.
+// `_raw` entry points cover scalar kinds; values made of others (Struct,
+// Sequence, Tuple) are recorded as their text (valueText), a Reference as its
+// address, and BigInt and Error values through the CBOR encoder.
 func (w *CtfsTraceWriter) replayValueRecord(handle C.trace_writer_t, name string, value tracetypes.ValueRecord) {
 	if value == nil {
 		return
@@ -911,22 +911,18 @@ func (w *CtfsTraceWriter) replayValueRecord(handle C.trace_writer_t, name string
 		C.free(unsafe.Pointer(cTypeName))
 		C.free(unsafe.Pointer(cRepr))
 
-	case tracetypes.StructValueRecord:
-		// Encode through the CBOR streaming encoder so the recorded value
-		// surfaces as `kind: "Struct"` (vrkStruct) in `ct-print --full`.
-		// See registerVariableString for the rationale (the FFI lacks a
-		// "register variable as Struct" entry point; we hand-build the
-		// CBOR blob via ct_value_begin_struct / ct_value_end_compound).
-		w.registerVariableStruct(handle, cName, v.Fields, uint64(v.TypeId))
-
-	case tracetypes.SequenceValueRecord:
-		cTypeName := C.CString("[]")
-		cRepr := C.CString(fmt.Sprintf("[...%d elements]", len(v.Elements)))
-		C.trace_writer_register_variable_raw(handle,
-			cName, cRepr,
-			C.int(C.FFI_TYPE_SLICE), cTypeName)
+	case tracetypes.StructValueRecord, tracetypes.SequenceValueRecord, tracetypes.TupleValueRecord:
+		kind, typeName := w.compoundType(value)
+		cTypeName := C.CString(typeName)
+		cRepr := C.CString(w.valueText(value))
+		C.trace_writer_register_variable_raw(handle, cName, cRepr, kind, cTypeName)
 		C.free(unsafe.Pointer(cTypeName))
 		C.free(unsafe.Pointer(cRepr))
+
+	case tracetypes.ErrorValueRecord:
+		w.withEncoded(handle, v, func(data *C.uint8_t, size C.size_t) {
+			C.trace_writer_register_variable_cbor(handle, cName, data, size)
+		})
 
 	case tracetypes.ReferenceValueRecord:
 		cTypeName := C.CString("*")
@@ -937,17 +933,8 @@ func (w *CtfsTraceWriter) replayValueRecord(handle C.trace_writer_t, name string
 		C.free(unsafe.Pointer(cTypeName))
 		C.free(unsafe.Pointer(cRepr))
 
-	case tracetypes.TupleValueRecord:
-		cTypeName := C.CString("()")
-		cRepr := C.CString(fmt.Sprintf("(...%d elements)", len(v.Elements)))
-		C.trace_writer_register_variable_raw(handle,
-			cName, cRepr,
-			C.int(C.FFI_TYPE_TUPLE), cTypeName)
-		C.free(unsafe.Pointer(cTypeName))
-		C.free(unsafe.Pointer(cRepr))
-
 	case tracetypes.BigIntValueRecord:
-		w.withBigInt(handle, v, func(data *C.uint8_t, size C.size_t) {
+		w.withEncoded(handle, v, func(data *C.uint8_t, size C.size_t) {
 			C.trace_writer_register_variable_cbor(handle, cName, data, size)
 		})
 
@@ -986,10 +973,17 @@ func (w *CtfsTraceWriter) replayReturnValue(handle C.trace_writer_t, value trace
 		C.free(unsafe.Pointer(cTypeName))
 
 	case tracetypes.BigIntValueRecord:
-		if !w.withBigInt(handle, v, func(data *C.uint8_t, size C.size_t) {
+		if !w.withEncoded(handle, v, func(data *C.uint8_t, size C.size_t) {
 			C.trace_writer_register_return_cbor(handle, data, size)
 		}) {
 			// Without its value, but the call must end.
+			C.trace_writer_register_return(handle)
+		}
+
+	case tracetypes.ErrorValueRecord:
+		if !w.withEncoded(handle, v, func(data *C.uint8_t, size C.size_t) {
+			C.trace_writer_register_return_cbor(handle, data, size)
+		}) {
 			C.trace_writer_register_return(handle)
 		}
 
@@ -1025,10 +1019,10 @@ func (w *CtfsTraceWriter) replayReturnValue(handle C.trace_writer_t, value trace
 		C.free(unsafe.Pointer(cRepr))
 
 	default:
-		cTypeName := C.CString("unknown")
-		cRepr := C.CString(fmt.Sprintf("%v", value))
-		C.trace_writer_register_return_raw(handle,
-			cRepr, C.int(C.FFI_TYPE_RAW), cTypeName)
+		kind, typeName := w.compoundType(value)
+		cTypeName := C.CString(typeName)
+		cRepr := C.CString(w.valueText(value))
+		C.trace_writer_register_return_raw(handle, cRepr, kind, cTypeName)
 		C.free(unsafe.Pointer(cTypeName))
 		C.free(unsafe.Pointer(cRepr))
 	}
@@ -1050,24 +1044,143 @@ func (w *CtfsTraceWriter) writeBigInt(enc C.value_encoder_t, handle C.trace_writ
 	return C.ct_value_write_bigint(enc, (*C.uint8_t)(unsafe.Pointer(&v.Bytes[0])), C.size_t(len(v.Bytes)), negative, typeId)
 }
 
-// withBigInt hands `register` the encoded BigInt value `v`. The FFI registers
-// an integer variable or return value directly only as an i64. False, with a
-// message on stderr, when the value cannot be encoded.
-func (w *CtfsTraceWriter) withBigInt(handle C.trace_writer_t, v tracetypes.BigIntValueRecord, register func(*C.uint8_t, C.size_t)) bool {
+// writeError encodes the value that stands for one that is not available.
+func (w *CtfsTraceWriter) writeError(enc C.value_encoder_t, handle C.trace_writer_t, v tracetypes.ErrorValueRecord) C.int {
+	cTypeName := C.CString("not available")
+	defer C.free(unsafe.Pointer(cTypeName))
+	typeId := C.uint64_t(C.trace_writer_ensure_type_id(handle, C.int(C.FFI_TYPE_ERROR), cTypeName))
+	msg := []byte(v.Msg)
+	if len(msg) == 0 {
+		return C.ct_value_write_error(enc, nil, 0, typeId)
+	}
+	return C.ct_value_write_error(enc, (*C.uint8_t)(unsafe.Pointer(&msg[0])), C.size_t(len(msg)), typeId)
+}
+
+// withEncoded hands `register` the encoded value `v`, a BigInt or an Error,
+// which the FFI registers as a variable or a return value only in that form.
+// False, with a message on stderr, when the value cannot be encoded.
+func (w *CtfsTraceWriter) withEncoded(handle C.trace_writer_t, v tracetypes.ValueRecord, register func(*C.uint8_t, C.size_t)) bool {
 	enc := C.ct_value_encoder_new()
 	if enc == nil {
-		fmt.Fprintf(os.Stderr, "codetracer: cannot allocate a value encoder for %s\n", v)
+		fmt.Fprintf(os.Stderr, "codetracer: cannot allocate a value encoder for %v\n", v)
 		return false
 	}
 	defer C.ct_value_encoder_free(enc)
-	if rc := w.writeBigInt(enc, handle, v); rc != 0 {
-		fmt.Fprintf(os.Stderr, "codetracer: cannot encode %s: %s\n", v, C.GoString(C.trace_writer_last_error()))
+	rc := C.int(1)
+	switch v := v.(type) {
+	case tracetypes.BigIntValueRecord:
+		rc = w.writeBigInt(enc, handle, v)
+	case tracetypes.ErrorValueRecord:
+		rc = w.writeError(enc, handle, v)
+	}
+	if rc != 0 {
+		fmt.Fprintf(os.Stderr, "codetracer: cannot encode %v: %s\n", v, C.GoString(C.trace_writer_last_error()))
 		return false
 	}
 	var size C.size_t
 	data := C.ct_value_get_bytes(enc, &size)
 	register(data, size)
 	return true
+}
+
+// maxShownDepth is how many levels of values inside values the text shows.
+const maxShownDepth = 16
+
+// compoundType is the kind and the type name a value made of others is
+// recorded under.
+func (w *CtfsTraceWriter) compoundType(value tracetypes.ValueRecord) (C.int, string) {
+	switch v := value.(type) {
+	case tracetypes.StructValueRecord:
+		return C.int(C.FFI_TYPE_STRUCT), w.structName(v.TypeId)
+	case tracetypes.SequenceValueRecord:
+		return C.int(C.FFI_TYPE_SLICE), "[]"
+	case tracetypes.TupleValueRecord:
+		return C.int(C.FFI_TYPE_TUPLE), "()"
+	case tracetypes.ReferenceValueRecord:
+		return C.int(C.FFI_TYPE_POINTER), "*"
+	}
+	return C.int(C.FFI_TYPE_RAW), "unknown"
+}
+
+// structName is a struct type's name without the word "struct" that debug/dwarf
+// puts before it.
+func (w *CtfsTraceWriter) structName(id tracetypes.TypeId) string {
+	return strings.TrimPrefix(w.typeNameOrDefault(id, "struct"), "struct ")
+}
+
+// valueText is a value as text, much like Rust's `{:?}`. Values made of others
+// are recorded as this text: the FFI has no way to register the names of a
+// struct type's fields, without which their values could not be told apart.
+func (w *CtfsTraceWriter) valueText(value tracetypes.ValueRecord) string {
+	var b strings.Builder
+	w.writeText(&b, value, 0)
+	return b.String()
+}
+
+func (w *CtfsTraceWriter) writeText(b *strings.Builder, value tracetypes.ValueRecord, depth int) {
+	if depth > maxShownDepth {
+		b.WriteString("...")
+		return
+	}
+	list := func(open, end string, elements []tracetypes.ValueRecord, omitted int) {
+		b.WriteString(open)
+		for i, e := range elements {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			w.writeText(b, e, depth+1)
+		}
+		if omitted > 0 {
+			fmt.Fprintf(b, ", ... %d more", omitted)
+		}
+		b.WriteString(end)
+	}
+	switch v := value.(type) {
+	case nil:
+		b.WriteString("<not available>")
+	case tracetypes.NilValueRecord:
+		b.WriteString("()")
+	case tracetypes.IntValueRecord:
+		fmt.Fprintf(b, "%d", v.I)
+	case tracetypes.BigIntValueRecord:
+		b.WriteString(v.String())
+	case tracetypes.FloatValueRecord:
+		text := strconv.FormatFloat(v.F, 'g', -1, 64)
+		if !strings.ContainsAny(text, ".eIN") {
+			text += ".0"
+		}
+		b.WriteString(text)
+	case tracetypes.BoolValueRecord:
+		fmt.Fprintf(b, "%t", v.B)
+	case tracetypes.StringValueRecord:
+		b.WriteString(strconv.Quote(v.Text))
+	case tracetypes.ErrorValueRecord:
+		fmt.Fprintf(b, "<%s>", v.Msg)
+	case tracetypes.ReferenceValueRecord:
+		fmt.Fprintf(b, "&0x%x", v.Address)
+	case tracetypes.SequenceValueRecord:
+		list("[", "]", v.Elements, v.Omitted)
+	case tracetypes.TupleValueRecord:
+		list("(", ")", v.Elements, 0)
+	case tracetypes.StructValueRecord:
+		b.WriteString(w.structName(v.TypeId))
+		if len(v.Fields) == 0 {
+			return
+		}
+		b.WriteString(" { ")
+		for i, field := range v.Fields {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			if i < len(v.Names) {
+				b.WriteString(v.Names[i] + ": ")
+			}
+			w.writeText(b, field, depth+1)
+		}
+		b.WriteString(" }")
+	default:
+		fmt.Fprintf(b, "<not available: a value of kind %T>", value)
+	}
 }
 
 // registerVariableString encodes a string value through the CBOR streaming
@@ -1125,45 +1238,6 @@ func (w *CtfsTraceWriter) registerVariableString(handle C.trace_writer_t, cName 
 	var outLen C.size_t
 	bytesPtr := C.ct_value_get_bytes(enc, &outLen)
 	C.trace_writer_register_variable_cbor(handle, cName, bytesPtr, outLen)
-}
-
-// registerVariableStruct encodes a struct value through the CBOR streaming
-// encoder so it surfaces as `kind: "Struct"` in `ct-print --full`.  The
-// emitted blob mirrors the shape of the StructValueRecord but flattens any
-// nested values into the same encoder buffer.  Field-level metadata is not
-// available from the upstream wazero recorder, so we emit an empty struct
-// (field_count=0) — the kind itself is what the strict test asserts on.
-func (w *CtfsTraceWriter) registerVariableStruct(handle C.trace_writer_t, cName *C.char, fields []tracetypes.ValueRecord, typeId uint64) {
-	enc := C.ct_value_encoder_new()
-	if enc == nil {
-		return
-	}
-	defer C.ct_value_encoder_free(enc)
-
-	cTypeName := C.CString("struct")
-	registeredId := C.trace_writer_ensure_type_id(handle,
-		C.int(C.FFI_TYPE_STRUCT), cTypeName)
-	C.free(unsafe.Pointer(cTypeName))
-	if uint64(registeredId) != ^uint64(0) {
-		typeId = uint64(registeredId)
-	}
-
-	// The wazero interpreter currently emits structs as anonymous Sample
-	// instances without recording field names.  The CBOR encoder requires
-	// the same field count to be opened and closed; emit an empty struct
-	// (matching what `ct_value_begin_struct(typeId, 0)` produces) so the
-	// reader still surfaces `kind: "Struct"`.
-	if rc := C.ct_value_begin_struct(enc, C.uint64_t(typeId), C.int(0)); rc != 0 {
-		return
-	}
-	if rc := C.ct_value_end_compound(enc); rc != 0 {
-		return
-	}
-
-	var outLen C.size_t
-	bytesPtr := C.ct_value_get_bytes(enc, &outLen)
-	C.trace_writer_register_variable_cbor(handle, cName, bytesPtr, outLen)
-	_ = fields // field-level encoding not yet supported by the upstream recorder
 }
 
 // variableNameById looks up the variable name for the given ID.  Falls back

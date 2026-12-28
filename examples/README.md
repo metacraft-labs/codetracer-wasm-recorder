@@ -113,6 +113,8 @@ The other fixtures explore complementary surface area:
 | [`collections.rs`](recorder-golden/collections.rs)     | `Vec`, `HashMap`, structs, tuples — `Sequence` / `Struct` / `Tuple` value records |
 | [`panic_path.rs`](recorder-golden/panic_path.rs)       | Explicit `panic!` — recorder emits an `Error`-kind event on trap |
 | [`wide_integers.rs`](recorder-golden/wide_integers.rs) | `u64` values at and above 2^63, in every place an integer is read from |
+| [`aggregates.rs`](recorder-golden/aggregates.rs) | Structs, tuples, `Vec`s and 128-bit integers, and types the recorder cannot read |
+| [`odd_values.rs`](recorder-golden/odd_values.rs) | Values that are easy to show wrongly: types of one name, text outside ASCII, pointer cycles |
 
 Record any of them the same way as `column_aware.wasm`.
 

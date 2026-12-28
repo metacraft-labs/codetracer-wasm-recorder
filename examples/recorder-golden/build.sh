@@ -35,7 +35,7 @@ cd "$(dirname "$0")"
 
 RUSTC="${RUSTC:-rustc}"
 
-for src in control_flow.rs nested_calls.rs collections.rs panic_path.rs column_aware.rs wide_integers.rs; do
+for src in control_flow.rs nested_calls.rs collections.rs panic_path.rs column_aware.rs wide_integers.rs aggregates.rs odd_values.rs; do
     out="${src%.rs}.wasm"
     echo "building $src -> $out"
     "$RUSTC" \

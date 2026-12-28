@@ -223,12 +223,15 @@ type StructValueRecord struct {
 	Kind   string        `json:"kind"`
 	Fields []ValueRecord `json:"field_values"`
 	TypeId TypeId        `json:"type_id"`
+	// Names holds the names of the fields. They go with the value because
+	// types are told apart by name only, and two can share one.
+	Names []string `json:"-"`
 }
 
 func (s StructValueRecord) IsValueRecord() {}
 
 func StructValue(fields []ValueRecord, typeId TypeId) StructValueRecord {
-	return StructValueRecord{"Struct", fields, typeId}
+	return StructValueRecord{"Struct", fields, typeId, nil}
 }
 
 type SequenceValueRecord struct {
@@ -236,12 +239,14 @@ type SequenceValueRecord struct {
 	Elements []ValueRecord `json:"elements"`
 	IsSlice  bool          `json:"is_slice"`
 	TypeId   TypeId        `json:"type_id"`
+	// Omitted counts the elements after those in Elements.
+	Omitted int `json:"-"`
 }
 
 func (s SequenceValueRecord) IsValueRecord() {}
 
 func SequenceValue(elements []ValueRecord, isSlice bool, typeId TypeId) SequenceValueRecord {
-	return SequenceValueRecord{"Sequence", elements, isSlice, typeId}
+	return SequenceValueRecord{"Sequence", elements, isSlice, typeId, 0}
 }
 
 type ReferenceValueRecord struct {
@@ -291,6 +296,39 @@ func (s BigIntValueRecord) String() string {
 		n.Neg(n)
 	}
 	return n.String()
+}
+
+// ErrorValueRecord stands for a value that the recorder cannot read. It is
+// shown to the user in place of the value, so that nothing else is.
+type ErrorValueRecord struct {
+	Kind   string `json:"kind"`
+	Msg    string `json:"msg"`
+	TypeId TypeId `json:"type_id"`
+}
+
+func (s ErrorValueRecord) IsValueRecord() {}
+
+// NotAvailable is the value of a variable, an argument or a result that could
+// not be read, and why.
+func NotAvailable(reason error) ErrorValueRecord {
+	return ErrorValueRecord{"Error", "not available: " + reason.Error(), 0}
+}
+
+// Int128Value is the value of a 128-bit integer given by its little-endian
+// two's complement bytes.
+func Int128Value(raw []byte, signed bool, typeId TypeId) ValueRecord {
+	bytes := make([]byte, 16)
+	for i := range bytes {
+		bytes[i] = raw[15-i]
+	}
+	n := new(big.Int).SetBytes(bytes)
+	if signed && bytes[0]&0x80 != 0 {
+		n.Sub(n, new(big.Int).Lsh(big.NewInt(1), 128))
+	}
+	if n.IsInt64() {
+		return IntValue(n.Int64(), typeId)
+	}
+	return BigIntValue(new(big.Int).Abs(n).Bytes(), n.Sign() < 0, typeId)
 }
 
 // UintValue is the value of an unsigned integer: an Int when an i64, which is

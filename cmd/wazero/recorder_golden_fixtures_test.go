@@ -64,10 +64,12 @@ const (
 // goldenFixtureNames lists every fixture, and doubles as the
 // completeness check in TestRecorderGoldenFixturesBuild.
 var goldenFixtureNames = []string{
+	"aggregates",
 	"collections",
 	"column_aware",
 	"control_flow",
 	"nested_calls",
+	"odd_values",
 	"panic_path",
 	"wide_integers",
 }
@@ -83,7 +85,7 @@ var goldenFixtureFlags = []string{
 
 var (
 	// goldenFixturesOnce makes the compilation happen exactly once
-	// per test binary.  Six tests read these six fixtures; without
+	// per test binary.  Six tests read these eight fixtures; without
 	// this they would be rebuilt per test, turning a ~9 s suite into
 	// a multi-minute one.
 	goldenFixturesOnce sync.Once

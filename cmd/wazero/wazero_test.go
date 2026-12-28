@@ -1101,6 +1101,7 @@ func TestRecordedTraceViaCtPrintJson(t *testing.T) {
 		Kind   string `json:"kind"`
 		I      *int64 `json:"i,omitempty"`
 		Text   string `json:"text,omitempty"`
+		R      string `json:"r,omitempty"`
 		B      *bool  `json:"b,omitempty"`
 		TypeID *int64 `json:"type_id,omitempty"`
 	}
@@ -1134,7 +1135,10 @@ func TestRecordedTraceViaCtPrintJson(t *testing.T) {
 					"variable `%s` declared kind=Bool but has no `b` field; got:\n%s",
 					v.Varname, string(v.Value))
 				pair.B = *vh.B
-			case "Reference", "Struct", "None":
+			case "Raw":
+				// A value made of others, as its text.
+				pair.Text = vh.R
+			case "Reference", "None":
 				// Compound / sentinel kinds — no scalar payload to
 				// extract for this test, but the kind is recorded so
 				// the structural assertions below still run.
@@ -1155,15 +1159,19 @@ func TestRecordedTraceViaCtPrintJson(t *testing.T) {
 	//   line 18  let x   = 3;        →  Int 3
 	//   line 19  let y   = 4;        →  Int 4
 	//
-	// (`test_struct` is a Sample {…} value — recorded as a Struct
-	// ValueRecord; covered by the strict-kind switch above and asserted
-	// for presence here.)
+	// (`test_struct` is a Sample {…} value — recorded as its text, with the
+	// value of each field.)
 	requireIntPair(t, observed, "x", 3)
 	requireIntPair(t, observed, "y", 4)
 	requireStringPair(t, observed, "blq", "abcd")
-	require.True(t, anyKind(observed, "test_struct", "Struct"),
-		"expected `test_struct` to surface as a Struct ValueRecord; "+
-			"observed=%v", observed)
+	require.True(t, anyKind(observed, "test_struct", "Raw"),
+		"expected `test_struct` to surface as text; observed=%v", observed)
+	for _, p := range observed {
+		if p.Name == "test_struct" {
+			want := `Sample { test_bool: true, test_string: "test", test_i32: 7, test_sample_atomic: &0x`
+			require.True(t, strings.HasPrefix(p.Text, want), "test_struct is shown as %s", p.Text)
+		}
+	}
 
 	// ----- Call exit return value: add_3_and_4() returns 7 ----------
 	// `return x + y` with x=3, y=4 — the CBOR return-value blob must

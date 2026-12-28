@@ -134,6 +134,10 @@ type (
 
 		TypesIndex map[string]tracetypes.TypeId
 
+		// ReadDepth and ReadParts bound the reading of one variable's value; see
+		// bytesToValueRecord in internal/engine/interpreter.
+		ReadDepth, ReadParts int
+
 		TypeIdIndex uint64
 	}
 

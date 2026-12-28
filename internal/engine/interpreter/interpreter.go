@@ -960,7 +960,10 @@ func (ce *callEngine) callNativeFunc(ctx context.Context, m *wasm.ModuleInstance
 		paramCount = len(frame.f.funcType.Params)
 	}
 	if paramCount > 0 {
-		functionParams = ce.stack[len(ce.stack)-paramCount:]
+		// A copy: the callee's own values overwrite its parameters on the
+		// stack, and traceReturnType needs the first one, the address of a
+		// struct result, when the callee is done.
+		functionParams = append(functionParams, ce.stack[len(ce.stack)-paramCount:]...)
 
 		// NOTE: IDK if this is 100$% correct. Seems that the params and the locals share namespace
 		//       and the rust complier tells that the params are stored as local variables.
@@ -4731,12 +4734,16 @@ func (ce *callEngine) callNativeFunc(ctx context.Context, m *wasm.ModuleInstance
 	if m.Record != nil && tracking_call {
 		traceFunctionEntry(m, &loggedCall, functionRecord, locals)
 
-		traceReturnType(functionRecord, m, ce, &functionParams)
+		results := 0
+		if frame.f.funcType != nil {
+			results = len(frame.f.funcType.Results)
+		}
+		traceReturnType(functionRecord, m, ce, &functionParams, results)
 	}
 }
 
 func traceReturnType(functionRecord wasmdebug.FunctionRecord,
-	m *wasm.ModuleInstance, ce *callEngine, functionParams *[]uint64,
+	m *wasm.ModuleInstance, ce *callEngine, functionParams *[]uint64, results int,
 ) {
 	if functionRecord.ReturnType == nil {
 		typeName := "void"
@@ -4750,53 +4757,79 @@ func traceReturnType(functionRecord wasmdebug.FunctionRecord,
 
 		m.Record.RegisterReturn(tracetypes.NilValue())
 	} else {
-		rawValue := ce.stack[len(ce.stack)-1]
-		rvSize := (*functionRecord.ReturnType).Size()
-
-		var value tracetypes.ValueRecord
-		if rvSize <= 8 {
-
-			rawBytes := make([]byte, 8)
-			binary.LittleEndian.PutUint64(rawBytes, rawValue)
-
-			// TODO: handle errors
-			value, _, _ = bytesToValueRecord(rawBytes, *functionRecord.ReturnType, m)
-		} else {
-			switch rt := (*functionRecord.ReturnType).(type) {
-			case *dwarf.StructType:
-				// TODO: This is broken 🥹. Must fix.
-				// EDIT: It works now 🙂
-
-				// TODO: Singleton structures are on the stack, handle them separately
-				// NOTE: This also affects the println! macro, it probably has some structures that get flattened in it's internals
-				rawBytes, ok := m.Memory().Read(uint32((*functionParams)[0]), uint32(rt.ByteSize))
-				if !ok {
-					panic("Failed to read return value")
-				}
-				value, _, _ = bytesToValueRecord(rawBytes, *functionRecord.ReturnType, m)
-			case *dwarf.ArrayType:
-
-				rawBytes, ok := m.Memory().Read(uint32((*functionParams)[0]), uint32(rt.Size()))
-				if !ok {
-					panic("Failed to read Array return value")
-				}
-
-				value, _, _ = bytesToValueRecord(rawBytes, *functionRecord.ReturnType, m)
-
-			default:
-
-				// 16 147
-				// TODO: Should this be rvSize ?
-				rawBytes := make([]byte, 8)
-				binary.LittleEndian.PutUint64(rawBytes, rawValue)
-
-				// TODO: handle errors
-				value, _, _ = bytesToValueRecord(rawBytes, *functionRecord.ReturnType, m)
-			}
+		value, err := readReturnValue(*functionRecord.ReturnType, m, ce, *functionParams, results)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Can't read the result of %s: %v\n", functionRecord.Name, err)
+			value = tracetypes.NotAvailable(err)
 		}
-
 		m.Record.RegisterReturn(value)
 	}
+}
+
+// isOneNumber says whether a value of the type is a single number for the
+// compiler: a number itself, or a struct or an array around just one.
+func isOneNumber(typ dwarf.Type) bool {
+	for {
+		var inner dwarf.Type
+		switch t := typ.(type) {
+		case *dwarf.StructType:
+			for _, field := range t.Field {
+				if field.Type == nil || field.Type.Size() == 0 {
+					continue
+				}
+				if inner != nil {
+					return false
+				}
+				inner = field.Type
+			}
+		case *dwarf.ArrayType:
+			if t.Count == 1 {
+				inner = t.Type
+			}
+		default:
+			return true
+		}
+		if inner == nil {
+			return false
+		}
+		typ = inner
+	}
+}
+
+// readReturnValue reads the result of a function that is about to return. A
+// WebAssembly function with a result has it on the stack. One without puts a
+// result of the source language, whatever its size, into the memory whose
+// address the caller passed as the first parameter.
+func readReturnValue(typ dwarf.Type, m *wasm.ModuleInstance, ce *callEngine, params []uint64, results int) (tracetypes.ValueRecord, error) {
+	if typ == nil {
+		return nil, errUnknownType
+	}
+	size := typ.Size()
+	var rawBytes []byte
+	if size == 0 {
+		rawBytes = nil
+	} else if results > 0 {
+		if results > 1 || len(ce.stack) == 0 || size > 8 {
+			return nil, errors.New("the result on the stack is not all of it")
+		}
+		rawBytes = binary.LittleEndian.AppendUint64(nil, ce.stack[len(ce.stack)-1])
+	} else {
+		// A number of up to 8 bytes is never passed in memory: the compiler
+		// found that nobody uses the result and took it out, and the first
+		// parameter is an ordinary one.
+		if size <= 8 && isOneNumber(typ) {
+			return nil, errors.New("the compiled function gives no result")
+		}
+		if len(params) == 0 {
+			return nil, errors.New("the address of the result is not known")
+		}
+		var ok bool
+		if rawBytes, ok = m.Memory().Read(uint32(params[0]), uint32(size)); !ok {
+			return nil, errors.New("the result is outside the memory")
+		}
+	}
+	value, _, err := bytesToValueRecord(rawBytes, typ, m)
+	return value, err
 }
 
 func traceFunctionEntry(m *wasm.ModuleInstance, loggedCall *bool, functionRecord wasmdebug.FunctionRecord, locals []uint64) {
@@ -4812,9 +4845,9 @@ func traceFunctionEntry(m *wasm.ModuleInstance, loggedCall *bool, functionRecord
 		val, err := readVariable(m, argRec, functionRecord, locals)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Can't read function argument %s: %v\n", argRec.Name, err)
-		} else {
-			args = append(args, m.Record.Arg(argRec.Name, val))
+			val = tracetypes.NotAvailable(err)
 		}
+		args = append(args, m.Record.Arg(argRec.Name, val))
 	}
 
 	// The call is registered BEFORE the callee's definition-line step. The
@@ -4846,9 +4879,9 @@ func traceCurrentLocals(localRecords *[]wasmdebug.VariableRecord, offset uint64,
 
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Can't read variable %s: %v\n", v.Name, err)
-			} else {
-				m.Record.RegisterVariable(v.Name, val)
+				val = tracetypes.NotAvailable(err)
 			}
+			m.Record.RegisterVariable(v.Name, val)
 		}
 	}
 }
@@ -4859,9 +4892,9 @@ func traceInlineEntry(m *wasm.ModuleInstance, rec wasmdebug.InlineRecord, functi
 		val, err := readVariable(m, argRec, functionRecord, locals)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Can't read inline argument %s: %v\n", argRec.Name, err)
-		} else {
-			args = append(args, m.Record.Arg(argRec.Name, val))
+			val = tracetypes.NotAvailable(err)
 		}
+		args = append(args, m.Record.Arg(argRec.Name, val))
 	}
 
 	m.Record.RegisterStep(rec.FileName, tracetypes.Line(rec.CallLine))

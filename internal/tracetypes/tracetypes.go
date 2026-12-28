@@ -14,7 +14,10 @@
 package tracetypes
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"math"
+	"math/big"
 	"strconv"
 )
 
@@ -278,6 +281,38 @@ func (s BigIntValueRecord) IsValueRecord() {}
 
 func BigIntValue(bytes []byte, negative bool, typeId TypeId) BigIntValueRecord {
 	return BigIntValueRecord{"BigInt", bytes, negative, typeId}
+}
+
+// String is the number in decimal: a compound value that holds one is
+// recorded as text (see tracewriter's stageCallArg).
+func (s BigIntValueRecord) String() string {
+	n := new(big.Int).SetBytes(s.Bytes)
+	if s.Negative {
+		n.Neg(n)
+	}
+	return n.String()
+}
+
+// UintValue is the value of an unsigned integer: an Int when an i64, which is
+// what the trace format's Int holds, can hold it, and a BigInt above that.
+func UintValue(u uint64, typeId TypeId) ValueRecord {
+	if u <= math.MaxInt64 {
+		return IntValue(int64(u), typeId)
+	}
+	return BigIntValue(binary.BigEndian.AppendUint64(nil, u), false, typeId)
+}
+
+// Uint64Of is the number an integer value of an unsigned type stands for, the
+// inverse of UintValue; false for any other value.
+func Uint64Of(value ValueRecord) (uint64, bool) {
+	switch v := value.(type) {
+	case IntValueRecord:
+		return uint64(v.I), v.I >= 0
+	case BigIntValueRecord:
+		n := new(big.Int).SetBytes(v.Bytes)
+		return n.Uint64(), !v.Negative && n.IsUint64()
+	}
+	return 0, false
 }
 
 // FullValueRecord pairs a variable id with its value — emitted on each

@@ -69,6 +69,7 @@ var goldenFixtureNames = []string{
 	"control_flow",
 	"nested_calls",
 	"panic_path",
+	"wide_integers",
 }
 
 // goldenFixtureFlags are passed to rustc for every fixture, ahead of
@@ -82,7 +83,7 @@ var goldenFixtureFlags = []string{
 
 var (
 	// goldenFixturesOnce makes the compilation happen exactly once
-	// per test binary.  Six tests read these five fixtures; without
+	// per test binary.  Six tests read these six fixtures; without
 	// this they would be rebuilt per test, turning a ~9 s suite into
 	// a multi-minute one.
 	goldenFixturesOnce sync.Once

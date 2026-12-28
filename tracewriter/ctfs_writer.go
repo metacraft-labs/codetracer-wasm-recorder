@@ -760,7 +760,7 @@ func (w *CtfsTraceWriter) replayEvent(handle C.trace_writer_t, event ctfsBuffere
 
 // stageCallArg stages one argument of the next call through
 // `trace_writer_register_call_arg`, which takes the value as a CBOR blob.
-// Scalars keep their kind (Int / Float / Bool / String / None) and the type
+// Scalars keep their kind (Int / BigInt / Float / Bool / String / None) and the type
 // name `replayValueRecord` gives the same value as a variable; any other
 // kind is staged as Raw with its `%v` representation (`replayValueRecord`
 // also folds most compound values to Raw). An argument that cannot be
@@ -797,6 +797,8 @@ func (w *CtfsTraceWriter) stageCallArg(handle C.trace_writer_t, fvr tracetypes.F
 	case tracetypes.IntValueRecord:
 		rc = C.ct_value_write_int(enc, C.int64_t(v.I),
 			typeId(C.int(C.FFI_TYPE_INT), w.typeNameOrDefault(v.TypeId, "i64")))
+	case tracetypes.BigIntValueRecord:
+		rc = w.writeBigInt(enc, handle, v)
 	case tracetypes.FloatValueRecord:
 		rc = C.ct_value_write_float(enc, C.double(v.F),
 			typeId(C.int(C.FFI_TYPE_FLOAT), w.typeNameOrDefault(v.TypeId, "f64")))
@@ -841,7 +843,7 @@ func (w *CtfsTraceWriter) replayVariableValue(handle C.trace_writer_t, fvr trace
 // replayValueRecord replays a single ValueRecord as a variable registration
 // through the FFI.  The Nim FFI's `trace_writer_register_variable_int` /
 // `_raw` entry points cover scalar kinds; compound kinds (Struct, Sequence,
-// Tuple, Reference, BigInt) are folded down to a `_raw` representation.
+// Tuple, Reference) are folded down to a `_raw` representation.
 //
 // A future strengthening pass should switch to the FFI's CBOR encoder
 // (`ct_value_encoder_*` + `trace_writer_register_variable_cbor`) so the
@@ -945,17 +947,9 @@ func (w *CtfsTraceWriter) replayValueRecord(handle C.trace_writer_t, name string
 		C.free(unsafe.Pointer(cRepr))
 
 	case tracetypes.BigIntValueRecord:
-		cTypeName := C.CString("BigInt")
-		repr := fmt.Sprintf("0x%x", v.Bytes)
-		if v.Negative {
-			repr = "-" + repr
-		}
-		cRepr := C.CString(repr)
-		C.trace_writer_register_variable_raw(handle,
-			cName, cRepr,
-			C.int(C.FFI_TYPE_INT), cTypeName)
-		C.free(unsafe.Pointer(cTypeName))
-		C.free(unsafe.Pointer(cRepr))
+		w.withBigInt(handle, v, func(data *C.uint8_t, size C.size_t) {
+			C.trace_writer_register_variable_cbor(handle, cName, data, size)
+		})
 
 	default:
 		cTypeName := C.CString("unknown")
@@ -970,8 +964,9 @@ func (w *CtfsTraceWriter) replayValueRecord(handle C.trace_writer_t, name string
 
 // replayReturnValue replays a function return value through the FFI.  The
 // Nim FFI carries the typed Int variant explicitly so `ct-print --full`
-// surfaces `kind: Int, i: ...` for the canonical add-3-and-4 fixture; other
-// kinds fall back to the string-repr `_raw` path.
+// surfaces `kind: Int, i: ...` for the canonical add-3-and-4 fixture; a
+// BigInt goes through the CBOR encoder, and other kinds fall back to the
+// string-repr `_raw` path.
 func (w *CtfsTraceWriter) replayReturnValue(handle C.trace_writer_t, value tracetypes.ValueRecord) {
 	if value == nil {
 		C.trace_writer_register_return(handle)
@@ -989,6 +984,14 @@ func (w *CtfsTraceWriter) replayReturnValue(handle C.trace_writer_t, value trace
 			C.int64_t(v.I),
 			C.int(C.FFI_TYPE_INT), cTypeName)
 		C.free(unsafe.Pointer(cTypeName))
+
+	case tracetypes.BigIntValueRecord:
+		if !w.withBigInt(handle, v, func(data *C.uint8_t, size C.size_t) {
+			C.trace_writer_register_return_cbor(handle, data, size)
+		}) {
+			// Without its value, but the call must end.
+			C.trace_writer_register_return(handle)
+		}
 
 	case tracetypes.NilValueRecord:
 		C.trace_writer_register_return(handle)
@@ -1029,6 +1032,42 @@ func (w *CtfsTraceWriter) replayReturnValue(handle C.trace_writer_t, value trace
 		C.free(unsafe.Pointer(cTypeName))
 		C.free(unsafe.Pointer(cRepr))
 	}
+}
+
+// writeBigInt encodes a BigInt value, with the name of its own type (for
+// example "u64").
+func (w *CtfsTraceWriter) writeBigInt(enc C.value_encoder_t, handle C.trace_writer_t, v tracetypes.BigIntValueRecord) C.int {
+	cTypeName := C.CString(w.typeNameOrDefault(v.TypeId, "BigInt"))
+	defer C.free(unsafe.Pointer(cTypeName))
+	typeId := C.uint64_t(C.trace_writer_ensure_type_id(handle, C.int(C.FFI_TYPE_INT), cTypeName))
+	negative := C.int(0)
+	if v.Negative {
+		negative = 1
+	}
+	if len(v.Bytes) == 0 {
+		return C.ct_value_write_bigint(enc, nil, 0, negative, typeId)
+	}
+	return C.ct_value_write_bigint(enc, (*C.uint8_t)(unsafe.Pointer(&v.Bytes[0])), C.size_t(len(v.Bytes)), negative, typeId)
+}
+
+// withBigInt hands `register` the encoded BigInt value `v`. The FFI registers
+// an integer variable or return value directly only as an i64. False, with a
+// message on stderr, when the value cannot be encoded.
+func (w *CtfsTraceWriter) withBigInt(handle C.trace_writer_t, v tracetypes.BigIntValueRecord, register func(*C.uint8_t, C.size_t)) bool {
+	enc := C.ct_value_encoder_new()
+	if enc == nil {
+		fmt.Fprintf(os.Stderr, "codetracer: cannot allocate a value encoder for %s\n", v)
+		return false
+	}
+	defer C.ct_value_encoder_free(enc)
+	if rc := w.writeBigInt(enc, handle, v); rc != 0 {
+		fmt.Fprintf(os.Stderr, "codetracer: cannot encode %s: %s\n", v, C.GoString(C.trace_writer_last_error()))
+		return false
+	}
+	var size C.size_t
+	data := C.ct_value_get_bytes(enc, &size)
+	register(data, size)
+	return true
 }
 
 // registerVariableString encodes a string value through the CBOR streaming

@@ -173,7 +173,7 @@ const
   goldenFixtureDir = "cmd/wazero/testdata/recorder-golden/build"
     ## ``goldenFixtureOutDir`` in ``cmd/wazero/recorder_golden_fixtures_test.go``.
   goldenFixtureNames = ["collections", "column_aware", "control_flow",
-                        "nested_calls", "panic_path"]
+                        "nested_calls", "panic_path", "wide_integers"]
     ## ``goldenFixtureNames`` in the same file. The builder itself fails if
     ## this list and the ``.rs`` sources disagree; the copy here only names
     ## the declared outputs.

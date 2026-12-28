@@ -305,12 +305,12 @@ func bytesToRuintRust(rawBytes []byte, typ *dwarf.StructType, m *wasm.ModuleInst
 
 	bytes := make([]byte, 0)
 	for _, n := range limbs.Elements {
-		limb, ok := n.(tracetypes.IntValueRecord)
+		limb, ok := tracetypes.Uint64Of(n)
 		if !ok {
 			return nil, INVALID_TYPE_ID, fmt.Errorf("not a Uint")
 		}
 
-		bytes = binary.LittleEndian.AppendUint64(bytes, uint64(limb.I))
+		bytes = binary.LittleEndian.AppendUint64(bytes, limb)
 	}
 
 	slices.Reverse(bytes)

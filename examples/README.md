@@ -112,6 +112,7 @@ The other fixtures explore complementary surface area:
 | [`nested_calls.rs`](recorder-golden/nested_calls.rs)   | 3-deep call chain plus recursion — `call_entry` / `call_exit` pairing |
 | [`collections.rs`](recorder-golden/collections.rs)     | `Vec`, `HashMap`, structs, tuples — `Sequence` / `Struct` / `Tuple` value records |
 | [`panic_path.rs`](recorder-golden/panic_path.rs)       | Explicit `panic!` — recorder emits an `Error`-kind event on trap |
+| [`wide_integers.rs`](recorder-golden/wide_integers.rs) | `u64` values at and above 2^63, in every place an integer is read from |
 
 Record any of them the same way as `column_aware.wasm`.
 

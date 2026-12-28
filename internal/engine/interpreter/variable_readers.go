@@ -178,8 +178,7 @@ func bytesToUint(rawBytes []byte, typ *dwarf.UintType, m *wasm.ModuleInstance) (
 		m.Record.RegisterTypeWithNewId(typeName, typeRecord)
 	}
 
-	// TODO: discuss int64 uint64 stuff?
-	return tracetypes.IntValue(int64(intVal), typeId), typeId, nil
+	return tracetypes.UintValue(intVal, typeId), typeId, nil
 }
 
 func bytesToBool(rawBytes []byte, typ *dwarf.BoolType, m *wasm.ModuleInstance) (tracetypes.ValueRecord, tracetypes.TypeId, error) {

@@ -113,6 +113,10 @@ jobs:
           # The job's own token, which can only read: every repository the job
           # reads is public.
           gh-token: ${{ github.token }}
+          # `repositories` names this repository alone, the only one the job's
+          # own token is installed on: setup-dev-env checks that and keeps the
+          # token to its own steps.
+          repositories: codetracer-wasm-recorder
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
@@ -135,6 +139,10 @@ jobs:
           # The job's own token, which can only read: every repository the job
           # reads is public.
           gh-token: ${{ github.token }}
+          # `repositories` names this repository alone, the only one the job's
+          # own token is installed on: setup-dev-env checks that and keeps the
+          # token to its own steps.
+          repositories: codetracer-wasm-recorder
 
       # The dev env must supply the Go this leg is named for. On Windows the
       # repro dev env's `go` comes from PATH, so without this check both
@@ -399,6 +407,10 @@ jobs:
           # The job's own token, which can only read: every repository the job
           # reads is public.
           gh-token: ${{ github.token }}
+          # `repositories` names this repository alone, the only one the job's
+          # own token is installed on: setup-dev-env checks that and keeps the
+          # token to its own steps.
+          repositories: codetracer-wasm-recorder
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}

@@ -100,6 +100,10 @@ jobs:
           # The job's own token, which can only read: every repository the job
           # reads is public.
           gh-token: ${{ github.token }}
+          # `repositories` names this repository alone, the only one the job's
+          # own token is installed on: setup-dev-env checks that and keeps the
+          # token to its own steps.
+          repositories: codetracer-wasm-recorder
 
       - name: repro build
         # Builds the conventional `default` collection declared in

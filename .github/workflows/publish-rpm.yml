@@ -18,8 +18,6 @@ name: publish-rpm
 #   CODETRACER_RPM_BUCKET_TOKEN            (R2/S3 token, if needed)
 #   CODETRACER_AUR_GPG_PRIVATE_KEY         (re-used: same GPG key)
 #   CODETRACER_AUR_GPG_PRIVATE_KEY_PASS
-#   CI_TOKEN_PROVIDER_APP_ID / CI_TOKEN_PROVIDER_PRIVATE_KEY
-#                                          (sibling clones in setup-dev-env)
 # Required variables:
 #   R2_CODETRACER_BUCKET_NAME
 #
@@ -53,6 +51,8 @@ on:
 
 jobs:
   build-and-publish-rpm:
+    permissions:
+      contents: read
     runs-on: [self-hosted, linux, "${{ (inputs.arch || 'x86_64') == 'aarch64' && 'arm64' || 'x64' }}"]
     name: rpm / ${{ inputs.arch || 'x86_64' }}
     environment: rpm
@@ -82,23 +82,19 @@ jobs:
           echo "Resolved version: ${version}"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup dev env
         # Installs Nix and clones the siblings listed in .github/sibling-repos
         # at the revisions this commit's repro.lock pins.
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
-          gh-token: ${{ steps.ci_token.outputs.token }}
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # The job's own token, which can only read: every repository the job
+          # reads is public.
+          gh-token: ${{ github.token }}
+          # `repositories` names this repository alone, the only one the job's
+          # own token is installed on: setup-dev-env checks that and keeps the
+          # token to its own steps.
+          repositories: codetracer-wasm-recorder
 
       - name: Build recorder binary
         run: |

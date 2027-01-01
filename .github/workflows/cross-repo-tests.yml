@@ -76,14 +76,6 @@ jobs:
     if: github.repository == 'metacraft-labs/codetracer-wasm-recorder' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
 
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       # ------------------------------------------------------------------
       # 1. Checkout this repository (codetracer-wasm-recorder)
       # ------------------------------------------------------------------
@@ -91,9 +83,10 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Check required secrets
+        env:
+          APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
         run: |
-          TOKEN="${{ steps.app-token.outputs.token }}"
-          if [ -z "$TOKEN" ]; then
+          if [ -z "$APP_ID" ]; then
             echo "::error::CI_TOKEN_PROVIDER_APP_ID secret is not configured."
             echo "::error::This secret is required for cross-repo tests (private sibling repos)."
             echo "::error::Add it in Settings > Secrets and variables > Actions."
@@ -113,9 +106,11 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
+          # The action mints a read-only token for `repositories`, uses it in
+          # its own steps and revokes it. The other siblings are public.
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-recorder
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
@@ -135,35 +130,19 @@ jobs:
             # db-backend build (.github/actions/setup-db-backend-siblings).
             codetracer-native-recorder
 
-      - name: Fetch every flake input and tool later steps evaluate, while the token is valid
-        # THE JOB'S ONE GITHUB CREDENTIAL DIES 60 MINUTES AFTER IT IS MINTED,
-        # AND THIS JOB OUTLIVES IT. setup-dev-env hands the installation token
-        # minted above to nix as `access-tokens = github.com=<token>` (through
-        # the `!include` NIX_CONFIG names). GitHub installation tokens "expire
-        # one hour from the time you create them", and a job mints its token
-        # in exactly one step: a second mint step later in the job is not
-        # allowed, so the token cannot be refreshed. After that hour nix still
-        # presents the dead token on every github.com fetch it has not cached,
-        # and GitHub answers `401 Bad credentials`, for public repos too.
+      - name: Fetch every flake input and tool later steps evaluate, with a token
+        # NO LATER STEP HAS A TOKEN FOR A PRIVATE REPOSITORY: refresh-build-auth
+        # mints this one for the repository below, hands it to this command
+        # alone and revokes it.
+        # The dev shell of codetracer-native-recorder reads one private flake
+        # input, codetracer-rr, so it is fetched here; a later evaluation of
+        # the same locked revision finds it in the Nix store and nix's fetcher
+        # cache under this job's $HOME, which repro's nix shares. The token
+        # lives one hour: keep long builds out of this step.
         #
-        # PR #38 job 128403454993 is what that costs: minted 12:27:24, and at
-        # 13:37:00 (+70 min), an hour into the cargo build below, db-backend's
-        # build.rs ran `repro exec ../codetracer-native-recorder -- bash
-        # ct_emulator/build_native_api.sh`; repro provisioned its pinned
-        # bootstrap C compiler (nixpkgs#gcc at nixpkgs addf7cf5) and nix got
-        # `HTTP error 401 "Bad credentials"` from
-        # api.github.com/repos/NixOS/nixpkgs/tarball/addf7cf5. "Bad
-        # credentials" rather than a rate-limit 403 is the tell: nix sent a
-        # token and GitHub rejected it.
-        #
-        # This is the fix codetracer's launcher-recorder-e2e.yml applies
-        # ("Fetch every flake input later steps evaluate, while the token is
-        # valid"): do every authenticated fetch near the top of the job, so a
-        # later evaluation of the same locked revision is answered from nix's
-        # fetcher cache under this job's $HOME (which repro's nix shares: the
-        # 401 above proves it read the same nix.conf). Re-minting the token
-        # before the long step (refresh-build-auth) would need a second mint
-        # step, which the one-mint-per-job rule above rules out.
+        # When codetracer's or codetracer-native-recorder's pin moves, check
+        # which private inputs of their flake.lock the dev shells read, and
+        # name those below. Inputs that no dev shell reads are not fetched.
         #
         # Two halves, because a flake evaluation alone does not cover repro:
         #   1. `nix eval` of each dev shell a later step enters, spelled the
@@ -179,38 +158,40 @@ jobs:
         #      codetracer's dev shell, which supplies the `repro` db-backend's
         #      build.rs calls. That provisions what repro itself fetches and
         #      no flake lock names -- the bootstrap compiler at reprobuild's
-        #      own nixpkgs pin, which is what failed above -- without this
-        #      workflow hard-coding that revision. It lands in repro's tool
+        #      own nixpkgs pin -- without this workflow hard-coding that
+        #      revision. It lands in repro's tool
         #      store, so build.rs reuses it rather than repeating it. That is
         #      the only `repro exec` the WASM flow test reaches: its harness
         #      runs wazero directly (record_wasm_trace), not through
         #      `repro exec` on this repo.
-        #
-        # NO CREDENTIAL IS HANDLED HERE: nix reads the token from the file
-        # setup-nix wrote, and its diagnostics carry the URL, never the header.
-        run: |
-          set -euo pipefail
-          SYSTEM="$(nix eval --impure --raw --expr builtins.currentSystem)"
-          CT_DIR="$(cd ../codetracer && pwd)"
-          NATIVE_DIR="$(cd ../codetracer-native-recorder && pwd)"
-          attr="devShells.${SYSTEM}.default"
-          dirs=("${CT_DIR}" "$(pwd)" "${NATIVE_DIR}")
-          flakes=('.?submodules=1' '.' '.?submodules=1')
-          for i in "${!dirs[@]}"; do
-            dir="${dirs[$i]}"
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-rr
+          run: |
+            set -euo pipefail
+            SYSTEM="$(nix eval --impure --raw --expr builtins.currentSystem)"
+            CT_DIR="$(cd ../codetracer && pwd)"
+            NATIVE_DIR="$(cd ../codetracer-native-recorder && pwd)"
+            attr="devShells.${SYSTEM}.default"
+            dirs=("${CT_DIR}" "$(pwd)" "${NATIVE_DIR}")
+            flakes=('.?submodules=1' '.' '.?submodules=1')
+            for i in "${!dirs[@]}"; do
+              dir="${dirs[$i]}"
+              started="${SECONDS}"
+              if ! (cd "${dir}" && nix eval --raw --no-write-lock-file "${flakes[$i]}#${attr}.drvPath" >/dev/null); then
+                echo "::error::could not evaluate ${attr} of ${dir}; nix's own diagnostic is above this line and names the input. A later step evaluates exactly this without a token, so it would fail the same way or worse."
+                exit 1
+              fi
+              echo "fetched: ${dir} #${attr} ($((SECONDS - started))s)"
+            done
             started="${SECONDS}"
-            if ! (cd "${dir}" && nix eval --raw --no-write-lock-file "${flakes[$i]}#${attr}.drvPath" >/dev/null); then
-              echo "::error::could not evaluate ${attr} of ${dir} while this job's GitHub token is still valid; nix's own diagnostic is above this line and names the input. A later step evaluates exactly this after the token has expired, so it would fail the same way or worse."
+            if ! (cd "${CT_DIR}" && nix develop '.?submodules=1' --command repro exec "${NATIVE_DIR}" -- true); then
+              echo "::error::could not provision the repro environment of ${NATIVE_DIR}; repro's diagnostic is above this line. db-backend's build.rs runs the same 'repro exec' without a token."
               exit 1
             fi
-            echo "fetched: ${dir} #${attr} ($((SECONDS - started))s)"
-          done
-          started="${SECONDS}"
-          if ! (cd "${CT_DIR}" && nix develop '.?submodules=1' --command repro exec "${NATIVE_DIR}" -- true); then
-            echo "::error::could not provision the repro environment of ${NATIVE_DIR} while this job's GitHub token is still valid; repro's diagnostic is above this line. db-backend's build.rs runs the same 'repro exec' after the token has expired."
-            exit 1
-          fi
-          echo "provisioned: repro exec ${NATIVE_DIR} ($((SECONDS - started))s)"
+            echo "provisioned: repro exec ${NATIVE_DIR} ($((SECONDS - started))s)"
 
       # ------------------------------------------------------------------
       # 3. Build wazero binary

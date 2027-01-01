@@ -37,6 +37,9 @@ jobs:
   # Not all toolchains are idempotent when generating wasm, so we don't check
   # in %.wasm as a part of this job.
   examples:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
     name: Build examples
     runs-on: ubuntu-22.04
     strategy:
@@ -49,22 +52,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
           nix-attr: ${{ matrix.go-version == '1.22' && 'go-floor' || 'go-1-23' }}
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # The job's own token, which can only read: every repository the job
+          # reads is public.
+          gh-token: ${{ github.token }}
+          # `repositories` names this repository alone, the only one the job's
+          # own token is installed on: setup-dev-env checks that and keeps the
+          # token to its own steps.
+          repositories: codetracer-wasm-recorder
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
